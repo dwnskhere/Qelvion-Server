@@ -203,11 +203,6 @@ async def delete_messages(chat_id: int, msg_ids: list) -> None:
     await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id, "msg_id": {"$in": msg_ids}}))
 
 
-async def delete_channel(chat_id: int) -> None:
-    await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id}), strict=True)
-    await _col("music_scan_state").delete_many({"chat_id": chat_id})
-
-
 #----- Cover art, one per album -----
 
 async def save_art(aid: str, mime: str, data: bytes) -> None:
@@ -235,39 +230,19 @@ async def drain(sid: str) -> int:
     return moved
 
 
-#----- Scan state -----
+#----- Scan job -----
 
-async def scan_states() -> list:
-    return await _col("music_scan_state").find({}, NO_ID).to_list(None)
-
-
-async def scan_state(chat_id: int) -> dict:
-    doc = await _col("music_scan_state").find_one({"chat_id": chat_id}, NO_ID)
-    return doc or {"chat_id": chat_id, "cursor": 0, "status": "idle", "indexed": 0, "error": ""}
+async def scan_job() -> dict:
+    return await _col("music_scan_state").find_one({"_id": "job"}, NO_ID) or {}
 
 
-async def save_scan_state(state: dict) -> None:
-    await _col("music_scan_state").update_one({"chat_id": state["chat_id"]}, {"$set": state}, upsert=True)
+async def save_scan_job(job: dict) -> None:
+    await _col("music_scan_state").replace_one({"_id": "job"}, {"_id": "job", **job}, upsert=True)
 
 
-#----- Playlists -----
-
-async def playlists() -> list:
-    return await _col("music_playlists").find({}, NO_ID).to_list(None)
+async def pending(max_attempts: int) -> list:
+    return await _find({"tags_pending": True, "tag_attempts": {"$lt": max_attempts}})
 
 
-async def playlist(pid: str):
-    return await _col("music_playlists").find_one({"id": pid}, NO_ID)
-
-
-async def save_playlist(doc: dict) -> None:
-    doc["changed"] = int(time.time())
-    await _col("music_playlists").update_one({"id": doc["id"]}, {"$set": doc}, upsert=True)
-
-
-async def delete_playlist(pid: str) -> None:
-    await _col("music_playlists").delete_one({"id": pid})
-
-
-def new_playlist(name: str) -> dict:
-    return {"id": "pl-" + secrets.token_hex(8), "name": name, "tracks": [], "created": int(time.time())}
+async def clear_tracks(chat_id: int) -> None:
+    await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id}), strict=True)

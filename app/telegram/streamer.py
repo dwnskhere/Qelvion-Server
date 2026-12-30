@@ -5,11 +5,13 @@ from collections import OrderedDict
 
 from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
+from pyrogram.errors import FloodWait
 
 from app.logger import LOGGER
+from app.telegram import media
 from app.telegram.clients import tg
 
-CHUNK = 1024 * 1024
+CHUNK = media.CHUNK
 MIME = {"flac": "audio/flac", "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
         "ogg": "audio/ogg", "opus": "audio/ogg", "wav": "audio/wav"}
 #----- Messages expire on Telegram's side, so they are cached only briefly
@@ -46,14 +48,24 @@ async def _message(number: int, client, chat_id: int, msg_id: int):
     return message
 
 
-async def _pick(chat_id: int, msg_id: int):
+async def _pick(chat_id: int, msg_id: int, first: int):
+    """A client that can actually deliver the file, with its first piece already fetched."""
     pool = [tg.bot, *tg.helpers]
-    #----- Least busy first; a helper without channel access falls through to the next
+    wait = 0
+    #----- Least busy first; one that lacks access or must wait falls through to the next
     for number in sorted(range(len(pool)), key=lambda n: tg.load.get(n, 0)):
+        client = pool[number]
         try:
-            return number, pool[number], await _message(number, pool[number], chat_id, msg_id)
+            message = await _message(number, client, chat_id, msg_id)
+            return number, client, message, await media.fetch(client, message, first)
+        except FloodWait as e:
+            wait = min(wait or int(e.value), int(e.value))
         except Exception as e:
+            _messages.pop((number, chat_id, msg_id), None)
             LOGGER.warning(f"Client {number} cannot read {chat_id}/{msg_id}: {e}")
+    if wait:
+        raise HTTPException(503, f"Telegram asked to wait {wait}s. A helper bot avoids this",
+                            headers={"Retry-After": str(wait)})
     raise HTTPException(404, "File is not available on Telegram")
 
 
@@ -62,7 +74,6 @@ async def serve(request: Request, track: dict) -> Response:
     if not size:
         raise HTTPException(404, "Empty file")
     start, end, partial = parse_range(request.headers.get("range"), size)
-    number, client, message = await _pick(track["chat_id"], track["msg_id"])
     headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1), "Cache-Control": "private"}
     if partial:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
@@ -71,20 +82,26 @@ async def serve(request: Request, track: dict) -> Response:
     if request.method == "HEAD":
         return Response(status_code=status, headers=headers, media_type=media_type)
 
+    first = start // CHUNK
+    #----- Fetched before the headers go out, so a failure still gets a proper status
+    number, client, message, head = await _pick(track["chat_id"], track["msg_id"], first)
+
     async def body():
-        first = start // CHUNK
         skip, left = start - first * CHUNK, end - start + 1
         stream_id = object()
         tg.load[number] = tg.load.get(number, 0) + 1
         active[stream_id] = f"{track['artist']} - {track['title']}"
         try:
-            async for chunk in client.stream_media(message, offset=first, limit=end // CHUNK - first + 1):
-                piece = chunk[skip:skip + left]
-                skip = 0
-                left -= len(piece)
-                yield piece
-                if left <= 0:
-                    break
+            piece = head[skip:skip + left]
+            left -= len(piece)
+            yield piece
+            if left > 0:
+                async for chunk in media.chunks(client, message, first + 1, end // CHUNK - first):
+                    piece = chunk[:left]
+                    left -= len(piece)
+                    yield piece
+                    if left <= 0:
+                        break
         finally:
             tg.load[number] -= 1
             active.pop(stream_id, None)

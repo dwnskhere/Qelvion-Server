@@ -9,12 +9,13 @@ os.environ.update(API_ID="1", API_HASH="x", BOT_TOKEN="1:x", SECRET_KEY="test-se
                   DATABASE="mongodb://h/track,mongodb://h/s1,mongodb://h/s2")
 
 import pytest
+from pyrogram.errors import FloodWait
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
 from app.core.database import db
 from app.core.settings import settings
-from app.telegram import streamer
+from app.telegram import media, streamer
 from app.telegram.clients import tg
 from app.web import auth
 from app.web.main import create_app
@@ -41,11 +42,25 @@ class FakeTelegram:
     async def get_messages(self, chat_id, ids):
         return [self.message(i) for i in ids] if isinstance(ids, list) else self.message(ids)
 
-    async def stream_media(self, message, limit=0, offset=0):
-        data = self.files[message.id][1]
-        chunks = [data[i:i + streamer.CHUNK] for i in range(0, len(data), streamer.CHUNK)]
-        for chunk in chunks[offset:offset + limit if limit else None]:
-            yield chunk
+    title = "Hindi FLAC"
+
+    async def get_chat(self, chat_id):
+        return types.SimpleNamespace(id=chat_id, title=self.title)
+
+    async def send_message(self, chat_id, text, **kwargs):
+        return types.SimpleNamespace(id=max(self.files, default=0) + 1)
+
+    async def delete_messages(self, chat_id, msg_id):
+        pass
+
+
+flood: dict = {"seconds": 0}
+
+
+async def fake_fetch(client, message, index):
+    if flood["seconds"]:
+        raise FloodWait(value=flood["seconds"])
+    return client.files[message.id][1][index * media.CHUNK:(index + 1) * media.CHUNK]
 
 
 @pytest.fixture
@@ -55,6 +70,8 @@ def env(monkeypatch):
     db.storages, db.active = {}, ""
     settings.password_hash = settings.base_url = ""
     auth._failures.clear()
+    monkeypatch.setattr(media, "fetch", fake_fetch)
+    flood["seconds"] = 0
     streamer._messages.clear()
     tg.bot, tg.helpers, tg.userbot, tg.load = FakeTelegram(), [], None, {}
 

@@ -13,7 +13,7 @@ from app.music import scanner, signing, store
 from app.telegram import streamer
 from app.telegram.clients import tg
 from app.web.auth import require_auth
-from app.web.themes import get_theme, theme_key
+from app.web.themes import get_all_themes, get_theme, theme_key
 
 router = APIRouter()
 templates = Jinja2Templates(directory=os.path.join(os.path.dirname(__file__), "..", "web", "templates"))
@@ -27,21 +27,32 @@ def _public_base(request: Request) -> str:
 
 @router.get("/")
 async def panel(request: Request, _=Depends(require_auth)):
-    return templates.TemplateResponse(request, "panel.html", {"theme": get_theme(theme_key(request))})
+    return templates.TemplateResponse(request, "panel.html", {"theme": get_theme(theme_key(request)), "themes": get_all_themes(), "current_theme": theme_key(request)})
+
+
+async def _names(cfg: dict) -> dict:
+    names = dict(cfg.get("names") or {})
+    missing = [c for c in cfg["channels"] if str(c) not in names]
+    for chat_id in missing:
+        try:
+            names[str(chat_id)] = (await tg.bot.get_chat(chat_id)).title or str(chat_id)
+        except Exception:
+            continue
+    if missing:
+        await store.set_config(names=names)
+    return names
 
 
 async def _state(request: Request) -> dict:
     cfg = await store.get_config()
     key, base = cfg["addon_key"], _public_base(request)
-    channels = []
-    for chat_id in cfg["channels"]:
-        scan = await store.scan_state(chat_id)
-        #----- Strings: channel ids are too long to trust to every JSON client as numbers
-        channels.append({"id": str(chat_id), "status": scan["status"], "indexed": scan["indexed"], "error": scan["error"]})
     tracks = await store.ready_tracks()
+    names = await _names(cfg)
+    #----- Strings: channel ids are too long to trust to every JSON client as numbers
+    channels = [{"id": str(c), "name": names.get(str(c), str(c)), "tracks": sum(t["chat_id"] == c for t in tracks)}
+                for c in cfg["channels"]]
     return {
         "enabled": cfg["enabled"], "auto_index": cfg["auto_index"], "channels": channels,
-        "userbot": tg.userbot is not None,
         "manifest_url": f"{base}/a/{key}/manifest.json" if key else "",
         "subsonic_url": base,
         "username": settings.username, "app_password": cfg["app_password"],
@@ -130,35 +141,46 @@ async def add_channel(body: Channel, request: Request, _=Depends(require_auth)):
         raise HTTPException(400, "Make the bot an admin of this channel first")
     cfg = await store.get_config()
     if chat.id not in cfg["channels"]:
-        await store.set_config(channels=[*cfg["channels"], chat.id])
+        names = {**(cfg.get("names") or {}), str(chat.id): chat.title or str(chat.id)}
+        await store.set_config(channels=[*cfg["channels"], chat.id], names=names)
     return await _state(request)
 
 
 @router.delete("/api/channels/{chat_id}")
 async def remove_channel(chat_id: int, request: Request, _=Depends(require_auth)):
-    await scanner.stop(chat_id)
+    await scanner.forget(chat_id)
     cfg = await store.get_config()
+    await store.clear_tracks(chat_id)
     await store.set_config(channels=[c for c in cfg["channels"] if c != chat_id])
-    await store.delete_channel(chat_id)
     return await _state(request)
 
 
 class Scan(BaseModel):
-    action: str
+    channels: list[str] = []
+    mode: str = "scan"
 
 
-@router.post("/api/channels/{chat_id}/scan")
-async def scan(chat_id: int, body: Scan, request: Request, _=Depends(require_auth)):
-    if chat_id not in (await store.get_config())["channels"]:
-        raise HTTPException(404, "Unknown channel")
-    if body.action == "stop":
-        await scanner.stop(chat_id)
-    else:
-        try:
-            await scanner.start(chat_id, restart=body.action == "rescan")
-        except RuntimeError as e:
-            raise HTTPException(400, str(e))
-    return await _state(request)
+@router.get("/api/scan")
+async def scan_status(_=Depends(require_auth)):
+    return await scanner.status()
+
+
+@router.post("/api/scan")
+async def scan_start(body: Scan, _=Depends(require_auth)):
+    known = {str(c): c for c in (await store.get_config())["channels"]}
+    if body.mode not in ("scan", "rescan") or any(c not in known for c in body.channels):
+        raise HTTPException(400, "Unknown channel or mode")
+    try:
+        await scanner.start([known[c] for c in body.channels], body.mode)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    return await scanner.status()
+
+
+@router.post("/api/scan/cancel")
+async def scan_cancel(_=Depends(require_auth)):
+    await scanner.cancel()
+    return await scanner.status()
 
 
 @router.post("/api/key")

@@ -2,12 +2,19 @@
 from pyrogram import filters
 from pyrogram.handlers import DeletedMessagesHandler, MessageHandler
 
-from app.music import live, scanner, store
+import asyncio
+
+from app.music import indexer, live, scanner, store
 from app.telegram.clients import tg
+
+
+_tasks: list = []
 
 
 async def init_music() -> None:
     await store.ensure_indexes()
     tg.bot.add_handler(MessageHandler(live.on_upload, filters.channel & (filters.audio | filters.document)))
     tg.bot.add_handler(DeletedMessagesHandler(live.on_deleted))
-    await scanner.resume_all()
+    await scanner.resume()
+    #----- Kept so the task is not garbage collected
+    _tasks.append(asyncio.create_task(indexer.retry_loop()))
