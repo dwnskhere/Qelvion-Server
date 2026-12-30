@@ -20,7 +20,7 @@ from app.web.themes import get_all_themes, get_theme, theme_key
 
 public = APIRouter()
 api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
-BACKUP = ("settings", "state", "storages", "music_config", "music_user", "music_playlists")
+BACKUP = ("settings", "state", "storages", "music_config", "music_user", "music_playlists", "music_artist_names")
 control = {"restart": None}
 
 

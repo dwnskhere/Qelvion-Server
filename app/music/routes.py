@@ -9,7 +9,8 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app.core.settings import settings
-from app.music import scanner, signing, store
+from app.music import catalog, scanner, signing, store
+from app.music.text import normalize
 from app.telegram import streamer
 from app.telegram.clients import tg
 from app.web.auth import require_auth
@@ -215,6 +216,107 @@ async def art(album_id: str, _=Depends(require_auth)):
     return Response(bytes(found["data"]), media_type=found["mime"])
 
 
+#----- Artist library -----
+
+@router.get("/api/artists")
+async def artists(q: str = "", _=Depends(require_auth)):
+    lib, art = await catalog.load(), await store.art_ids()
+    words = normalize(q).split()
+    out = []
+    for a in lib["artists"].values():
+        #----- Original spellings stay searchable after a rename
+        haystack = " ".join([normalize(a["name"]), *a["keys"]])
+        if all(w in haystack for w in words):
+            releases = [lib["releases"][r] for r in a["releases"]]
+            covers = (catalog.cover_of(r, art) for r in catalog.newest_first(releases))
+            out.append({"id": a["id"], "name": a["name"], "releases": len(releases),
+                        "cover": next((c for c in covers if c), None)})
+    return {"artists": sorted(out, key=lambda a: a["name"].casefold())}
+
+
+def _find(items: dict, key: str, what: str) -> dict:
+    if key not in items:
+        raise HTTPException(404, f"{what} not found")
+    return items[key]
+
+
+@router.get("/api/artists/{artist_id}")
+async def artist_page(artist_id: str, _=Depends(require_auth)):
+    lib, art = await catalog.load(), await store.art_ids()
+    found = _find(lib["artists"], artist_id, "Artist")
+    mine = catalog.newest_first([lib["releases"][r] for r in found["releases"]])
+    shelves = [{"type": kind, "title": title, "releases": [catalog.card(r, art) for r in mine if r["type"] == kind]}
+               for kind, title in catalog.SHELVES]
+    return {"id": artist_id, "name": found["name"], "shelves": [s for s in shelves if s["releases"]]}
+
+
+@router.get("/api/releases/{release_id}")
+async def release_page(release_id: str, _=Depends(require_auth)):
+    lib, art = await catalog.load(), await store.art_ids()
+    release = _find(lib["releases"], release_id, "Release")
+    fields = ("id", "title", "artist", "disc_no", "track_no", "duration", "format", "bit_depth", "sample_rate")
+    return {**catalog.card(release, art),
+            "artists": [{"id": a, "name": lib["artists"][a]["name"]} for a in release["owners"]],
+            "tracks": [{f: t.get(f) for f in fields} for t in release["tracks"]]}
+
+
+class ReleaseEdit(BaseModel):
+    title: str | None = None
+    release_type: str | None = None
+
+
+@router.patch("/api/releases/{release_id}")
+async def edit_release(release_id: str, body: ReleaseEdit, _=Depends(require_auth)):
+    release = _find((await catalog.load())["releases"], release_id, "Release")
+    changes = {}
+    if body.title and body.title.strip() and body.title.strip() != release["title"]:
+        changes["album"] = body.title.strip()[:300]
+    if body.release_type:
+        if body.release_type not in dict(catalog.SHELVES):
+            raise HTTPException(400, "Unknown release type")
+        changes["release_type"] = body.release_type
+    ids = [t["id"] for t in release["tracks"]]
+    if changes:
+        for tid in ids:
+            await store.edit_track(tid, changes)
+    #----- Title or type can move a release to a new id
+    after = (await catalog.load())["releases"]
+    new = next((r["id"] for r in after.values() if any(t["id"] in ids for t in r["tracks"])), release_id)
+    return {"id": new}
+
+
+class Name(BaseModel):
+    name: str
+
+
+@router.put("/api/artists/{artist_id}/name")
+async def rename(artist_id: str, body: Name, _=Depends(require_auth)):
+    found = _find((await catalog.load())["artists"], artist_id, "Artist")
+    name = body.name.strip()[:200]
+    if not normalize(name):
+        raise HTTPException(400, "Enter a name")
+    await store.rename_artist(list(found["keys"]), name)
+    after = (await catalog.load())["artists"]
+    new = next((a["id"] for a in after.values() if found["keys"] & a["keys"]), artist_id)
+    return {"id": new}
+
+
+#----- Covers for BitChord: it loads images without any login, so the link is signed -----
+
+ART_LIFETIME = 30 * 86400
+
+
+@router.get("/art/{album_id}")
+async def signed_art(album_id: str, exp: int = 0, sig: str = ""):
+    cfg = await store.get_config()
+    if not (cfg["enabled"] and signing.valid(cfg["signing_secret"], "art:" + album_id, exp, sig)):
+        raise HTTPException(403, "Link expired or invalid")
+    found = await store.get_art(album_id)
+    if not found:
+        raise HTTPException(404, "No cover")
+    return Response(bytes(found["data"]), media_type=found["mime"], headers={"Cache-Control": "private, max-age=86400"})
+
+
 #----- BitChord addon (private key in the path) -----
 
 async def addon_access(key: str) -> dict:
@@ -235,12 +337,19 @@ async def manifest(cfg: dict = Depends(addon_access)):
 
 
 @router.get("/a/{key}/search")
-async def addon_search(q: str = "", cfg: dict = Depends(addon_access)):
-    return {"tracks": [
-        {"id": t["id"], "title": t["title"], "artist": t["artist"], "album": t["album"],
-         "duration": t["duration"], "format": t["format"]}
-        for t in await store.search(q)
-    ]}
+async def addon_search(request: Request, q: str = "", cfg: dict = Depends(addon_access)):
+    found, art = await store.search(q), await store.art_ids()
+    #----- A day-rounded expiry keeps a cover's address stable, so the app can cache it
+    exp = (int(time.time()) // 86400) * 86400 + ART_LIFETIME
+    out = []
+    for t in found:
+        row = {"id": t["id"], "title": t["title"], "artist": t["artist"], "album": t["album"],
+               "duration": t["duration"], "format": t["format"]}
+        if t["album_id"] in art:
+            sig = signing.sign(cfg["signing_secret"], "art:" + t["album_id"], exp)
+            row["artworkURL"] = f"{_public_base(request)}/art/{t['album_id']}?exp={exp}&sig={sig}"
+        out.append(row)
+    return {"tracks": out}
 
 
 @router.get("/a/{key}/stream/{track_id}")

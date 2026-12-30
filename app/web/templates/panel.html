@@ -8,6 +8,22 @@
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
 {% include "_style.html" %}
+<style>
+.seg { align-self: flex-start; } .seg > a { text-decoration: none; }
+.tile { display: block; color: var(--text); text-decoration: none; min-width: 0; }
+.art { aspect-ratio: 1; width: 100%; border-radius: 16px; object-fit: cover; display: grid; place-items: center; background: color-mix(in srgb, var(--primary) 14%, var(--card)); color: var(--primary); font-size: 2rem; font-weight: 600; }
+.round { border-radius: 9999px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 1.1rem; margin-top: 1rem; }
+.tiles.list { grid-template-columns: 1fr; gap: .5rem; }
+.tiles.list .tile { display: flex; align-items: center; gap: .9rem; }
+.tiles.list .art { width: 48px; font-size: 1.1rem; flex-shrink: 0; }
+.shelf { display: flex; gap: 1rem; overflow-x: auto; padding-bottom: .5rem; scroll-snap-type: x proximity; }
+.shelf .tile { width: 160px; flex: 0 0 160px; scroll-snap-align: start; }
+.shelf.open { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+.shelf.open .tile { width: auto; }
+.hero { display: flex; flex-wrap: wrap; gap: 1.25rem; align-items: flex-end; }
+.hero .art { width: 170px; }
+</style>
 </head>
 <body>
 {% set nav = [('home','Home','fa-house'),('library','Library','fa-music'),('channels','Channels','fa-tower-broadcast'),('tools','Tools','fa-screwdriver-wrench'),('connect','Connect','fa-plug'),('settings','Settings','fa-gear')] %}
@@ -38,8 +54,15 @@
 <div class="stack"><div class="stat-grid" id="counts"></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-wave-square"></i> Now playing</span></h2><div id="streams" class="hint"></div></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-clock-rotate-left"></i> Recently added</span></h2><table><tbody id="recent"></tbody></table></div></div>
 </section>
 <section data-page="library" hidden>
+<div class="page-head"><div><h1 class="page-title">Library</h1><p class="page-sub">Your artists and their releases</p></div></div>
+<div class="stack"><div class="seg"><a href="#library" class="active"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage"><i class="fa-solid fa-pen"></i> Manage tracks</a></div>
+<div id="lib-list"><div class="row"><input class="field" id="artist-q" placeholder="Search artists"><button class="btn btn-ghost" id="layout" type="button"></button></div><div id="artists"></div></div>
+<div id="lib-detail" class="stack"></div>
+</div>
+</section>
+<section data-page="manage" hidden>
 <div class="page-head"><div><h1 class="page-title">Library</h1><p class="page-sub">Search and correct your tracks</p></div></div>
-<div class="stack"><div class="row"><input class="field" id="q" placeholder="Search title, artist or album"><select class="field" id="status"><option value="">All visible</option><option value="needs_review">Missing tags</option><option value="hidden">Hidden</option></select></div><div class="surface-card panel" id="editor" hidden></div><div class="surface-card panel"><table><thead><tr><th>Title</th><th>Artist</th><th>Album</th><th>Quality</th><th></th></tr></thead><tbody id="tracks"></tbody></table></div><div class="row"><button class="btn btn-ghost" id="prev">Previous</button><span id="pageinfo" class="hint"></span><button class="btn btn-ghost" id="next">Next</button></div></div>
+<div class="stack"><div class="seg"><a href="#library"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage" class="active"><i class="fa-solid fa-pen"></i> Manage tracks</a></div><div class="row"><input class="field" id="q" placeholder="Search title, artist or album"><select class="field" id="status"><option value="">All visible</option><option value="needs_review">Missing tags</option><option value="hidden">Hidden</option></select></div><div class="surface-card panel" id="editor" hidden></div><div class="surface-card panel"><table><thead><tr><th>Title</th><th>Artist</th><th>Album</th><th>Quality</th><th></th></tr></thead><tbody id="tracks"></tbody></table></div><div class="row"><button class="btn btn-ghost" id="prev">Previous</button><span id="pageinfo" class="hint"></span><button class="btn btn-ghost" id="next">Next</button></div></div>
 </section>
 <section data-page="channels" hidden>
 <div class="page-head"><div><h1 class="page-title">Channels</h1><p class="page-sub">Where your music lives</p></div></div>
@@ -187,7 +210,103 @@ async function recent() {
   if (!data) return;
   $('recent').replaceChildren(...data.tracks.slice(0, 8).map(t => { const tr = el('tr'); [t.title, t.artist, quality(t)].forEach(v => tr.append(el('td', v))); return tr; }));
 }
+const PREVIEW = 12;
+let layout = 'grid';
+function cover(id, name, round) {
+  const fallback = el('div', ([...name][0] || '?').toUpperCase(), 'art' + (round ? ' round' : ''));
+  if (!id) return fallback;
+  const img = el('img', '', 'art' + (round ? ' round' : ''));
+  img.loading = 'lazy'; img.alt = ''; img.src = '/api/art/' + id; img.onerror = () => img.replaceWith(fallback);
+  return img;
+}
+function tile(href, art, title, sub) {
+  const a = el('a', '', 'tile'), text = el('div', '', 'grow');
+  a.href = href; a.title = title;
+  text.append(el('div', title, 'clip'), el('div', sub, 'hint clip'));
+  a.append(art, text); return a;
+}
+const releaseTile = r => tile('#library/release/' + r.id, cover(r.cover, r.title), r.title,
+  [r.date.slice(0, 4), `${r.tracks} track${r.tracks === 1 ? '' : 's'}`].filter(Boolean).join(' · '));
+
+async function artistList() {
+  const data = await request('GET', 'artists?q=' + encodeURIComponent($('artist-q').value));
+  if (!data) return;
+  $('layout').textContent = layout === 'grid' ? 'List view' : 'Grid view';
+  const box = el('div', '', 'tiles' + (layout === 'list' ? ' list' : ''));
+  box.append(...data.artists.map(a => tile('#library/artist/' + a.id, cover(a.cover, a.name, true), a.name, `${a.releases} release${a.releases === 1 ? '' : 's'}`)));
+  $('artists').replaceChildren(data.artists.length ? box : el('p', 'No artists yet. Add a channel and scan it from Tools.', 'hint'));
+}
+
+async function artistPage(id) {
+  const a = await request('GET', 'artists/' + id);
+  if (!a) return [];
+  const head = el('div', '', 'hero'), title = el('div', '', 'grow');
+  const name = el('input', '', 'field'); name.value = a.name; name.setAttribute('aria-label', 'Artist name');
+  const form = el('div', '', 'row'); form.hidden = true;
+  form.append(name, button('Save name', async () => {
+    const done = await request('PUT', `artists/${id}/name`, {name: name.value});
+    if (done) { if (done.id === id) library(); else location.hash = 'library/artist/' + done.id; }
+  }, 'btn btn-primary'));
+  title.append(el('p', 'Artist', 'label-caps'), el('h2', a.name, 'page-title'), button('Rename', () => form.hidden = !form.hidden), form);
+  const first = a.shelves.flatMap(s => s.releases).find(r => r.cover);
+  head.append(cover(first?.cover, a.name, true), title);
+  return [head, ...a.shelves.map(s => {
+    const card = el('div', '', 'surface-card panel'), bar = el('h2'), shelf = el('div', '', 'shelf');
+    bar.append(el('span', `${s.title} (${s.releases.length})`));
+    const fill = all => { shelf.classList.toggle('open', all); shelf.replaceChildren(...s.releases.slice(0, all ? undefined : PREVIEW).map(releaseTile)); };
+    const more = button('See all', () => { const all = !shelf.classList.contains('open'); fill(all); more.textContent = all ? 'Show less' : 'See all'; });
+    if (s.releases.length > 4) bar.append(more);
+    fill(false); card.append(bar, shelf); return card;
+  })];
+}
+
+const clock = s => s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : '';
+const TYPES = [['album', 'Album'], ['single', 'Single'], ['ep', 'EP'], ['soundtrack', 'Soundtrack'], ['other', 'Other']];
+
+async function releasePage(id) {
+  const r = await request('GET', 'releases/' + id);
+  if (!r) return [];
+  const head = el('div', '', 'hero'), info = el('div', '', 'grow');
+  const by = el('div', '', 'row');
+  by.append(...r.artists.map(a => { const l = el('a', a.name, 'btn btn-ghost'); l.href = '#library/artist/' + a.id; return l; }));
+  const label = TYPES.find(t => t[0] === r.type)[1];
+  info.append(el('p', [label, r.date].filter(Boolean).join(' · '), 'label-caps'), el('h2', r.title, 'page-title'), by);
+  head.append(cover(r.cover, r.title), info);
+
+  const fix = el('div', '', 'surface-card panel'), title = el('input', '', 'field'), type = el('select', '', 'field');
+  title.value = r.title; title.setAttribute('aria-label', 'Release title'); type.setAttribute('aria-label', 'Release type');
+  type.append(...TYPES.map(([v, t]) => { const o = el('option', t); o.value = v; o.selected = v === r.type; return o; }));
+  const row = el('div', '', 'row');
+  row.append(title, type, button('Save', async () => {
+    const done = await request('PATCH', 'releases/' + id, {title: title.value, release_type: type.value});
+    if (done) { toast('Saved', 'success'); if (done.id === id) library(); else location.hash = 'library/release/' + done.id; }
+  }, 'btn btn-primary'));
+  fix.append(el('h2', 'Correct this release'), row);
+
+  const list = el('div', '', 'surface-card panel'), table = el('table'), body = el('tbody');
+  const discs = new Set(r.tracks.map(t => t.disc_no || 1)).size > 1;
+  body.append(...r.tracks.map(t => {
+    const tr = el('tr');
+    [discs ? `${t.disc_no || 1}.${t.track_no ?? '-'}` : t.track_no ?? '-', t.title, t.artist, clock(t.duration), quality(t)].forEach(v => tr.append(el('td', v)));
+    return tr;
+  }));
+  table.append(body); list.append(table);
+  return [head, list, fix];
+}
+
+let drawing = 0;
 async function library() {
+  const [, kind, id] = location.hash.slice(1).split('/');
+  const turn = ++drawing;
+  $('lib-list').hidden = !!kind; $('lib-detail').hidden = !kind;
+  if (!kind) return artistList();
+  $('lib-detail').replaceChildren(el('p', 'Loading…', 'hint'));
+  const nodes = await (kind === 'artist' ? artistPage(id) : releasePage(id));
+  //----- A slower, older page must not overwrite a newer one
+  if (turn === drawing) $('lib-detail').replaceChildren(...nodes);
+}
+
+async function manage() {
   const data = await request('GET', `tracks?q=${encodeURIComponent($('q').value)}&status=${$('status').value}&page=${page}`);
   if (!data) return;
   $('pageinfo').textContent = `${data.total} tracks, page ${page + 1}`;
@@ -197,7 +316,7 @@ async function library() {
     [t.title, t.artist, t.album, quality(t)].forEach(v => tr.append(el('td', v)));
     const td = el('td');
     td.append(button('Edit', () => editor(t)), button(t.status === 'hidden' ? 'Restore' : 'Hide', async () => {
-      if (await request('PUT', `tracks/${t.id}/hidden`, {hidden: t.status !== 'hidden'})) library();
+      if (await request('PUT', `tracks/${t.id}/hidden`, {hidden: t.status !== 'hidden'})) manage();
     }));
     tr.append(td); return tr;
   }));
@@ -219,7 +338,7 @@ function editor(t) {
       if (input.value === String(t[f] ?? '')) continue;
       body[f] = input.type === 'number' ? (input.value ? Number(input.value) : null) : input.value;
     }
-    if (await request('PATCH', 'tracks/' + t.id, body)) { box.hidden = true; library(); act('GET', 'state'); }
+    if (await request('PATCH', 'tracks/' + t.id, body)) { box.hidden = true; manage(); act('GET', 'state'); }
   }, 'btn btn-primary'), button('Cancel', () => box.hidden = true));
   box.append(row); box.hidden = false; box.scrollIntoView();
 }
@@ -335,13 +454,14 @@ $('restore').onchange = async () => {
 };
 
 function show() {
-  const name = location.hash.slice(1) || 'home';
+  const name = location.hash.slice(1).split('/')[0] || 'home';
   document.querySelectorAll('[data-page]').forEach(p => p.hidden = p.dataset.page !== name);
-  document.querySelectorAll('.rail-item, .dock-item[href], .sheet-link').forEach(a => a.hash === '#' + name ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
-  const at = ['home', 'library', 'channels', 'tools'].indexOf(name);
+  document.querySelectorAll('.rail-item, .dock-item[href], .sheet-link').forEach(a => a.hash === '#' + (name === 'manage' ? 'library' : name) ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  const at = ['home', 'library', 'channels', 'tools'].indexOf(name === 'manage' ? 'library' : name);
   $('dock-pill').style.transform = `translateX(${(at < 0 ? 4 : at) * 100}%)`;
   sheet(false); window.scrollTo(0, 0);
   if (name === 'library') library();
+  if (name === 'manage') manage();
   if (name === 'home') recent();
   if (name === 'tools') scanPoll();
   if (name === 'home' || name === 'settings') system();
@@ -363,11 +483,13 @@ for (const [id, method, path] of [['gen', 'POST', 'key'], ['revoke', 'DELETE', '
 }
 document.querySelectorAll('[data-show]').forEach(b => b.onclick = () => { const i = $(b.dataset.show); i.type = i.type === 'password' ? 'text' : 'password'; b.textContent = i.type === 'password' ? 'Show' : 'Hide'; });
 document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => navigator.clipboard.writeText($(b.dataset.copy).value).then(() => toast('Copied', 'success'), () => toast('Copy failed. Press Show and copy by hand.')));
-$('q').oninput = () => { page = 0; clearTimeout(window.timer); window.timer = setTimeout(library, 300); };
-$('status').onchange = () => { page = 0; library(); };
-$('prev').onclick = () => { page--; library(); };
-$('next').onclick = () => { page++; library(); };
+$('q').oninput = () => { page = 0; clearTimeout(window.timer); window.timer = setTimeout(manage, 300); };
+$('status').onchange = () => { page = 0; manage(); };
+$('prev').onclick = () => { page--; manage(); };
+$('next').onclick = () => { page++; manage(); };
 window.onhashchange = show;
+$('artist-q').oninput = () => { clearTimeout(window.artistTimer); window.artistTimer = setTimeout(artistList, 300); };
+$('layout').onclick = () => { layout = layout === 'grid' ? 'list' : 'grid'; artistList(); };
 act('GET', 'state').then(show);
 setInterval(() => { if (location.hash === '#tools' || scanState?.status === 'running') scanPoll(); }, 2000);
 </script>

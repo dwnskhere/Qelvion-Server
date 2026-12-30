@@ -7,7 +7,7 @@ from app.core import crypto
 from app.core.database import QUOTA_WORDS, db
 from app.music.text import normalize, query_tokens
 
-EDITABLE = ("title", "artist", "album", "album_artist", "genre", "year", "track_no", "disc_no", "duration")
+EDITABLE = ("title", "artist", "album", "album_artist", "genre", "year", "track_no", "disc_no", "duration", "release_type")
 NO_ID = {"_id": 0}
 SLIM = {"_id": 0, "lyrics": 0}
 SEALED = ("addon_key", "signing_secret", "app_password")
@@ -70,7 +70,12 @@ def album_id(t: dict) -> str:
 
 
 def _derive(track: dict) -> dict:
-    track.update(track.get("override") or {})
+    override = track.get("override") or {}
+    track.update(override)
+    #----- A hand-typed name replaces the list read from the file
+    for field, names in (("artist", "artists"), ("album_artist", "album_artists")):
+        if field in override:
+            track[names] = []
     track["search_text"] = normalize(f"{track['title']} {track['artist']} {track['album']}")
     track["album_id"] = album_id(track)
     track["artist_id"] = artist_id(artist_name(track))
@@ -203,7 +208,22 @@ async def delete_messages(chat_id: int, msg_ids: list) -> None:
     await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id, "msg_id": {"$in": msg_ids}}))
 
 
+#----- Artist names corrected by hand: original (normalised) name -> shown name -----
+
+async def artist_names() -> dict:
+    return {d["key"]: d["name"] for d in await _col("music_artist_names").find({}, NO_ID).to_list(None)}
+
+
+async def rename_artist(keys: list, name: str) -> None:
+    for key in keys:
+        await _col("music_artist_names").update_one({"key": key}, {"$set": {"key": key, "name": name}}, upsert=True)
+
+
 #----- Cover art, one per album -----
+
+async def art_ids() -> set:
+    found = await db.fan_out(lambda d: d["music_art"].find({}, {"_id": 0, "id": 1}).to_list(None))
+    return {a["id"] for _, rows in found for a in rows}
 
 async def save_art(aid: str, mime: str, data: bytes) -> None:
     sid = await db.writable()

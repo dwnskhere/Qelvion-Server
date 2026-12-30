@@ -4,9 +4,13 @@ import re
 import struct
 
 import mutagen
+from mutagen.easyid3 import EasyID3
+
+#----- Picard's multi-value MP3 tags that mutagen does not map by default
+for _key, _desc in (("artists", "ARTISTS"), ("albumartists", "ALBUMARTISTS"), ("releasetype", "RELEASETYPE")):
+    EasyID3.RegisterTXXXKey(_key, _desc)
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac"}
-TAG_KEYS = ("title", "artist", "album", "album_artist", "isrc", "track_no", "disc_no", "year", "genre")
 MAX_ART = 1_500_000
 
 
@@ -82,9 +86,65 @@ def audio_media(message):
     return doc if ext in AUDIO_EXTS or mime.startswith("audio/") else None
 
 
+#----- Tag names (any format) -> our names
+NAMES = {
+    "title": "title", "artist": "artist", "album": "album", "albumartist": "album_artist", "isrc": "isrc",
+    "tracknumber": "track_no", "discnumber": "disc_no", "date": "date", "year": "date", "genre": "genre",
+    "lyrics": "lyrics", "unsyncedlyrics": "lyrics", "artists": "artists", "albumartists": "album_artists",
+    "compilation": "compilation", "releasetype": "release_type", "musicbrainz_albumtype": "release_type",
+    "musicbrainz_artistid": "mb_artist_ids", "musicbrainz_albumartistid": "mb_album_artist_ids",
+    "musicbrainz_releasegroupid": "mb_release_group_id", "musicbrainz_albumid": "mb_release_id",
+    "musicbrainz_trackid": "mb_recording_id",
+}
+LISTS = ("artists", "album_artists", "mb_artist_ids", "mb_album_artist_ids")
+SECONDARY_OTHER = {"compilation"}
+
+
+def release_type(values: list, compilation: str = ""):
+    """album, ep, single, soundtrack, other, or None when the files do not say."""
+    words = {w.strip().lower() for v in values for w in re.split(r"[;/,+]", str(v)) if w.strip()}
+    if "soundtrack" in words:
+        return "soundtrack"
+    if words & SECONDARY_OTHER or str(compilation).strip() == "1":
+        return "other"
+    for kind in ("ep", "single", "album"):
+        if kind in words:
+            return kind
+    return "other" if words else None
+
+
+def normalise(raw: dict) -> dict:
+    """raw maps tag name to a list of values."""
+    found: dict = {}
+    for key, values in raw.items():
+        name = NAMES.get(key.lower())
+        values = [str(v).strip() for v in values if str(v).strip()]
+        if name and values:
+            found.setdefault(name, []).extend(values)
+    out = {}
+    for name, values in found.items():
+        if name in LISTS:
+            out[name] = list(dict.fromkeys(values))
+        elif name == "artist":
+            #----- Repeated ARTIST tags mean several artists
+            out[name] = ", ".join(values)
+            if len(values) > 1:
+                found_artists = list(dict.fromkeys(values))
+                out.setdefault("artists", found_artists)
+        elif name != "release_type":
+            out[name] = values[0]
+    kind = release_type(found.get("release_type", []), out.pop("compilation", ""))
+    if kind:
+        out["release_type"] = kind
+    date = re.match(r"\d{4}(-\d{2}(-\d{2})?)?", out.pop("date", ""))
+    if date:
+        out["date"], out["year"] = date.group(0), date.group(0)[:4]
+    return out
+
+
 def parse_flac(head: bytes) -> dict:
     """Read STREAMINFO and VORBIS_COMMENT from the start of a FLAC file, even if cut short."""
-    out = {}
+    out, raw = {}, {}
     if head[:4] != b"fLaC":
         return out
     pos = 4
@@ -110,17 +170,13 @@ def parse_flac(head: bytes) -> dict:
                     offset += 4
                     key, _, value = block[offset:offset + length].decode("utf-8", "replace").partition("=")
                     offset += length
-                    key = {"albumartist": "album_artist", "tracknumber": "track_no", "discnumber": "disc_no",
-                           "date": "year", "unsyncedlyrics": "lyrics"}.get(key.lower(), key.lower())
-                    if key in (*TAG_KEYS, "lyrics") and value.strip():
-                        #----- Repeated ARTIST tags mean several artists
-                        out[key] = f"{out[key]}, {value.strip()}" if key == "artist" and key in out else value.strip()
+                    raw.setdefault(key.lower(), []).append(value)
             except struct.error:
                 pass
         if last:
             break
         pos += 4 + size
-    return out
+    return {**out, **normalise(raw)}
 
 
 def read_tags(head: bytes) -> dict:
@@ -133,17 +189,20 @@ def read_tags(head: bytes) -> dict:
         return {}
     if parsed is None:
         return {}
-    out = {}
+    tags = parsed.tags or {}
+    raw = {}
+    for key in NAMES:
+        try:
+            value = tags.get(key)
+        except (KeyError, ValueError):
+            continue
+        if value:
+            raw[key] = value if isinstance(value, list) else [value]
+    out = normalise(raw)
     #----- Used only when Telegram gives no duration (files sent as documents)
     out["length"] = getattr(parsed.info, "length", 0)
     out["bitrate"] = getattr(parsed.info, "bitrate", 0)
     out["read_size"] = len(head)
-    for key, name in (("title", "title"), ("artist", "artist"), ("album", "album"),
-                      ("albumartist", "album_artist"), ("isrc", "isrc"),
-                      ("tracknumber", "track_no"), ("discnumber", "disc_no"), ("date", "year"), ("genre", "genre")):
-        value = (parsed.tags or {}).get(key)
-        if value and str(value[0]).strip():
-            out[name] = str(value[0]).strip()
     for attr, name in (("sample_rate", "sample_rate"), ("bits_per_sample", "bit_depth")):
         if getattr(parsed.info, attr, None):
             out[name] = getattr(parsed.info, attr)
@@ -174,6 +233,10 @@ def build_track(media, tags: dict, chat_id: int, msg_id: int, tid: str) -> dict:
         "year": _number(tags.get("year")),
         "isrc": tags.get("isrc", "").replace("-", "").upper(),
         "duration": duration, "format": fmt,
+        "release_type": tags.get("release_type"), "release_date": tags.get("date"),
+        "artists": tags.get("artists", []), "album_artists": tags.get("album_artists", []),
+        **{k: tags.get(k) for k in ("mb_artist_ids", "mb_album_artist_ids", "mb_release_group_id",
+                                    "mb_release_id", "mb_recording_id")},
         "sample_rate": tags.get("sample_rate"), "bit_depth": tags.get("bit_depth"),
         "file_name": file_name, "size": media.file_size,
         "status": "ready" if title and artist and duration else "needs_review",
