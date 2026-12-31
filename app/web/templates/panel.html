@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ current_theme }}" class="{{ 'dark' if theme.is_dark else 'light' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="{{ theme.colors.background }}">
+<title>Qelvion</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
+{% include "_style.html" %}
+<style>
+.seg { align-self: flex-start; } .seg > a { text-decoration: none; }
+.tile { display: block; color: var(--text); text-decoration: none; min-width: 0; }
+.art { aspect-ratio: 1; width: 100%; border-radius: 16px; object-fit: cover; display: grid; place-items: center; background: color-mix(in srgb, var(--primary) 14%, var(--card)); color: var(--primary); font-size: 2rem; font-weight: 600; }
+.round { border-radius: 9999px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 1.1rem; margin-top: 1rem; }
+.tiles.list { grid-template-columns: 1fr; gap: .5rem; }
+.tiles.list .tile { display: flex; align-items: center; gap: .9rem; }
+.tiles.list .art { width: 48px; font-size: 1.1rem; flex-shrink: 0; }
+.shelf { display: flex; gap: 1rem; overflow-x: auto; padding-bottom: .5rem; scroll-snap-type: x proximity; }
+.shelf .tile { width: 160px; flex: 0 0 160px; scroll-snap-align: start; }
+.shelf.open { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+.shelf.open .tile { width: auto; }
+.hero { display: flex; flex-wrap: wrap; gap: 1.25rem; align-items: flex-end; }
+.hero .art { width: 170px; }
+</style>
+</head>
+<body>
+{% set nav = [('home','Home','fa-house'),('library','Library','fa-music'),('channels','Channels','fa-tower-broadcast'),('tools','Tools','fa-screwdriver-wrench'),('connect','Connect','fa-plug'),('settings','Settings','fa-gear')] %}
+<aside id="rail" aria-label="Primary">
+  <a href="#home" class="rail-logo" aria-label="Qelvion"><i class="fa-solid fa-headphones"></i></a>
+  <nav class="rail-nav">{% for id, label, icon in nav %}<a href="#{{ id }}" class="rail-item"><span class="ico"><i class="fa-solid {{ icon }}"></i></span>{{ label }}</a>{% endfor %}</nav>
+  <form method="post" action="/logout"><button class="icon-btn" aria-label="Log out"><i class="fa-solid fa-right-from-bracket"></i></button></form>
+</aside>
+<div class="shell">
+<header id="topbar">
+  <a href="#home" class="brand"><span class="brand-mark"><i class="fa-solid fa-headphones"></i></span>Qelvion</a>
+  <form method="post" action="/logout"><button class="icon-btn" aria-label="Log out"><i class="fa-solid fa-right-from-bracket"></i></button></form>
+</header>
+<nav id="dock" aria-label="Primary">
+  <div class="dock-row">
+    <span class="dock-pill" id="dock-pill"></span>
+    {% for id, label, icon in nav[:4] %}<a href="#{{ id }}" class="dock-item"><i class="fa-solid {{ icon }}"></i><span>{{ label }}</span></a>{% endfor %}
+    <button type="button" class="dock-item" id="more-btn"><i class="fa-solid fa-grip"></i><span>More</span></button>
+  </div>
+</nav>
+<div class="scrim" id="scrim"></div>
+<div id="sheet"><div class="sheet-grip"></div><div class="sheet-grid">{% for id, label, icon in nav[4:] %}<a href="#{{ id }}" class="sheet-link"><i class="fa-solid {{ icon }}"></i>{{ label }}</a>{% endfor %}</div></div>
+<div id="toast-container" role="status"></div>
+<dialog id="ask"><p id="ask-text"></p><div class="row" style="justify-content:flex-end"><button class="btn btn-ghost" id="ask-no">Cancel</button><button class="btn btn-danger" id="ask-yes">Confirm</button></div></dialog>
+<main class="wrap page-in">
+<section data-page="home" hidden>
+<div class="page-head"><div><h1 class="page-title">Overview</h1><p class="page-sub">Your library at a glance</p></div></div>
+<div class="stack"><div class="stat-grid" id="counts"></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-wave-square"></i> Now playing</span></h2><div id="streams" class="hint"></div></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-clock-rotate-left"></i> Recently added</span></h2><table><tbody id="recent"></tbody></table></div></div>
+</section>
+<section data-page="library" hidden>
+<div class="page-head"><div><h1 class="page-title">Library</h1><p class="page-sub">Your artists and their releases</p></div></div>
+<div class="stack"><div class="seg"><a href="#library" class="active"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage"><i class="fa-solid fa-pen"></i> Manage tracks</a><a href="#metadata"><i class="fa-solid fa-wand-magic-sparkles"></i> Metadata</a></div>
+<div id="lib-list"><div class="row"><input class="field" id="artist-q" placeholder="Search artists"><button class="btn btn-ghost" id="layout" type="button"></button></div><div id="artists"></div></div>
+<div id="lib-detail" class="stack"></div>
+</div>
+</section>
+<section data-page="manage" hidden>
+<div class="page-head"><div><h1 class="page-title">Library</h1><p class="page-sub">Search and correct your tracks</p></div></div>
+<div class="stack"><div class="seg"><a href="#library"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage" class="active"><i class="fa-solid fa-pen"></i> Manage tracks</a><a href="#metadata"><i class="fa-solid fa-wand-magic-sparkles"></i> Metadata</a></div><div class="row"><input class="field" id="q" placeholder="Search title, artist or album"><select class="field" id="status"><option value="">All visible</option><option value="needs_review">Missing tags</option><option value="hidden">Hidden</option></select></div><div class="surface-card panel" id="editor" hidden></div><div class="surface-card panel"><table><thead><tr><th>Title</th><th>Artist</th><th>Album</th><th>Quality</th><th></th></tr></thead><tbody id="tracks"></tbody></table></div><div class="row"><button class="btn btn-ghost" id="prev">Previous</button><span id="pageinfo" class="hint"></span><button class="btn btn-ghost" id="next">Next</button></div></div>
+</section>
+<section data-page="metadata" hidden>
+<div class="page-head"><div><h1 class="page-title">Metadata</h1><p class="page-sub">Match your releases with MusicBrainz</p></div></div>
+<div class="stack"><div class="seg"><a href="#library"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage"><i class="fa-solid fa-pen"></i> Manage tracks</a><a href="#metadata" class="active"><i class="fa-solid fa-wand-magic-sparkles"></i> Metadata</a></div>
+<div class="surface-card panel"><h2>Lookup</h2>
+<p class="hint">Album, artist and track names are sent to MusicBrainz. It asks every app for a contact address. Your files are never changed.</p>
+<label class="hint">Contact email or website<input class="field" id="md-contact"></label>
+<div class="row"><button class="btn btn-ghost" id="md-save">Save contact</button><button class="btn btn-primary" id="md-toggle"></button><button class="btn btn-ghost" id="md-retry">Look up again</button></div>
+<div class="row"><button class="btn btn-ghost" id="md-unknown"></button></div>
+<div class="stat-grid" id="md-counts" style="margin-top:1rem"></div><p class="hint" id="md-provider"></p></div>
+<div class="surface-card panel"><h2>Artist discovery (experimental)</h2>
+<p class="hint">Finds an artist once on YouTube Music and matches all their releases, even without album tags. It uses an unofficial library with no account. Google may block or change it, and its terms restrict automated access, so read them before turning this on.</p>
+<div class="row"><button class="btn btn-primary" id="yt-toggle"></button></div>
+<div class="stat-grid" id="yt-counts" style="margin-top:1rem"></div><p class="hint" id="yt-provider"></p><div class="stack" id="yt-choose"></div></div>
+<div class="surface-card panel"><h2>Needs review</h2><div class="stack" id="md-review"></div></div>
+</div>
+</section>
+<section data-page="channels" hidden>
+<div class="page-head"><div><h1 class="page-title">Channels</h1><p class="page-sub">Where your music lives</p></div></div>
+<div class="stack"><div class="surface-card panel"><h2><span><i class="fa-solid fa-tower-broadcast"></i> Music channels</span></h2><div class="cards" id="channels"></div></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-plus"></i> Add a channel</span></h2><p class="hint">Make the bot an admin of the channel first.</p><div class="row"><input class="field" id="chat" placeholder="-1001234567890"><button class="btn btn-primary" id="add">Add channel</button></div></div></div>
+</section>
+<section data-page="tools" hidden>
+<div class="page-head"><div><h1 class="page-title">Tools</h1><p class="page-sub">Scan, index and maintain your library</p></div></div>
+<div class="stack"><div class="surface-card panel"><h2><span><i class="fa-solid fa-satellite-dish"></i> Channel Scanner</span><span id="scan-pill" class="status-pill status-idle">Idle</span></h2><p class="hint">The bot indexes older files. No user session is needed. Scans resume automatically.</p><p class="label-caps">Select channels</p><div class="chip-list" id="channel-list"></div><div class="row"><button class="btn btn-ghost" id="select-all">Select all</button><button class="btn btn-ghost" id="select-none">Clear</button></div><div class="row" style="justify-content:space-between"><b id="scan-current">No scan running</b><span class="hint"><i class="fa-regular fa-clock"></i> <span id="scan-elapsed">0s</span></span></div><div class="progress-track"><div class="progress-fill" id="scan-bar"></div></div><div class="stat-grid" style="margin-top:1rem"><div class="stat-box"><div class="v" id="sc-processed">0</div><div class="l">Processed</div></div><div class="stat-box"><div class="v" id="sc-indexed">0</div><div class="l">Indexed</div></div><div class="stat-box"><div class="v" id="sc-duplicate">0</div><div class="l">Skipped (dup)</div></div><div class="stat-box"><div class="v" id="sc-non_audio">0</div><div class="l">Non-audio</div></div><div class="stat-box"><div class="v" id="sc-errors">0</div><div class="l">Errors</div></div></div><div class="row"><button class="btn btn-primary" id="scan-start"><i class="fa-solid fa-play"></i> <span id="scan-start-label">Start Scan</span></button><button class="btn btn-warning" id="rescan"><i class="fa-solid fa-arrows-rotate"></i> Rescan (wipe and re-index)</button><button class="btn btn-danger" id="scan-cancel" disabled><i class="fa-solid fa-stop"></i> Stop</button></div><p class="hint" id="scan-error" style="color:var(--danger)"></p></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-broom"></i> Library maintenance</span></h2><div class="row"><button class="btn btn-ghost" data-tool="duplicates">Find duplicates</button><button class="btn btn-ghost" data-tool="missing">Remove missing files</button><button class="btn btn-ghost" data-tool="covers">Fetch missing covers</button></div><pre id="toolout"></pre></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-box-archive"></i> Backup</span></h2><div class="row"><a class="btn btn-ghost" href="/api/backup">Download backup</a></div><label class="hint">Restore from a backup file<input class="field" type="file" id="restore" accept="application/json"></label></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-file-lines"></i> Logs</span></h2><button class="btn btn-ghost" id="loadlogs">Refresh logs</button><pre id="logs"></pre></div></div>
+</section>
+<section data-page="connect" hidden>
+<div class="page-head"><div><h1 class="page-title">Connect</h1><p class="page-sub">Link your players</p></div></div>
+<div class="stack"><div class="surface-card panel"><h2><span><i class="fa-solid fa-puzzle-piece"></i> BitChord addon</span></h2><div class="row"><input class="field" id="url" type="password" readonly placeholder="No key yet"><button class="btn btn-ghost" data-show="url">Show</button><button class="btn btn-ghost" data-copy="url">Copy</button></div><div class="row"><button class="btn btn-primary" id="gen">Generate new key</button><button class="btn btn-danger" id="revoke">Revoke</button></div></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-server"></i> Navidrome / Subsonic</span></h2><label class="hint">Server URL<input class="field" id="sub" readonly></label><label class="hint">Username<input class="field" id="user" readonly></label><div class="row"><input class="field" id="pass" type="password" readonly placeholder="No password yet"><button class="btn btn-ghost" data-show="pass">Show</button><button class="btn btn-ghost" data-copy="pass">Copy</button></div><div class="row"><button class="btn btn-primary" id="genpass">Generate new password</button><button class="btn btn-danger" id="droppass">Revoke</button></div></div></div>
+</section>
+<section data-page="settings" hidden>
+<div class="page-head"><div><h1 class="page-title">Settings</h1><p class="page-sub">Server, storage and Telegram</p></div></div>
+<div class="stack">
+  <div id="note" role="status"></div>
+  <p class="label-caps">Music</p>
+  <div class="surface-card panel">
+    <div class="row"><button class="btn btn-ghost" id="enabled"></button><span>Turns the addon, Subsonic access and indexing on or off.</span></div>
+    <div class="row"><button class="btn btn-ghost" id="auto"></button><span>Index new uploads as they arrive.</span></div>
+  </div>
+  <p class="label-caps">General and security</p>
+  <div class="surface-card panel">
+    <label>Public base URL<input class="field" id="baseurl" placeholder="https://your-app.example"></label>
+    <label>Username<input class="field" id="adminuser"></label>
+    <label>Current password (needed to change username or password)<input class="field" id="curpass" type="password"></label>
+    <label>New password<input class="field" id="newpass" type="password"></label>
+    <label>Theme<select class="field" id="theme"></select></label>
+    <div class="row"><button class="btn btn-primary" id="savegeneral">Save</button></div>
+  </div>
+  <p class="label-caps">Storage databases</p>
+  <div class="surface-card panel">
+    <div id="storages"></div>
+    <div class="row"><input class="field" id="uri" type="password" placeholder="mongodb+srv://..."><button class="btn btn-primary" id="adduri">Add storage</button></div>
+    <div class="row"><input class="field" id="limit" type="number" min="10" aria-label="Size limit in MB"><button class="btn btn-ghost" id="savelimit">Set size limit (MB)</button></div>
+  </div>
+  <p class="label-caps">Telegram</p><p class="hint">The user session is optional. Indexing, scanning and playback use the bot.</p>
+  <div class="surface-card panel">
+    <div id="tgstatus"></div>
+    <div class="row"><input class="field" id="tg-phone" placeholder="Phone with country code"><button class="btn btn-ghost" data-tg="phone">Send code</button></div>
+    <div class="row"><input class="field" id="tg-code" placeholder="Login code"><button class="btn btn-ghost" data-tg="code">Sign in</button></div>
+    <div class="row"><input class="field" id="tg-password" type="password" placeholder="Two-step password"><button class="btn btn-ghost" data-tg="password">Confirm</button></div>
+    <div class="row"><input class="field" id="tg-session" type="password" placeholder="Optional: Pyrogram session string"><button class="btn btn-ghost" data-tg="session">Use session</button><button class="btn btn-danger" data-tg="logout">Remove Userbot</button></div>
+    <div class="row"><input class="field" id="tg-helpers" type="password" placeholder="Helper bot tokens, separated by spaces"><button class="btn btn-ghost" data-tg="helpers">Save helpers</button></div>
+  </div>
+  <p class="label-caps">Updates</p>
+  <div class="surface-card panel"><div class="row"><button class="btn btn-ghost" id="restart">Restart and update</button><span id="version"></span></div></div>
+</div>
+</section>
+</main>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let state = {channels: [], counts: {}}, page = 0, chosen = null, scanState = null;
+
+function toast(text, kind = 'error') {
+  const t = el('div', '', 'toast ' + kind);
+  t.append(el('i', '', 'fa-solid ' + (kind === 'error' ? 'fa-circle-exclamation' : 'fa-circle-check')), el('span', text));
+  $('toast-container').append(t); setTimeout(() => t.remove(), 5000);
+}
+async function request(method, path, body) {
+  try {
+    const res = await fetch('/api/' + path, {method, headers: {'Content-Type': 'application/json'}, body: body && JSON.stringify(body)});
+    if (res.status === 401 || res.redirected) { location.href = '/login'; return null; }
+    const data = await res.json();
+    if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed');
+    return data;
+  } catch (e) { toast(e.message); return null; }
+}
+async function act(method, path, body) {
+  const data = await request(method, path, body);
+  if (data) render(state = data);
+  return !!data;
+}
+function el(tag, text, cls) { const n = document.createElement(tag); n.textContent = text ?? ''; if (cls) n.className = cls; return n; }
+function button(text, fn, cls = 'btn btn-ghost') { const b = el('button', text, cls); b.type = 'button'; b.onclick = fn; return b; }
+function ask(text) {
+  $('ask-text').textContent = text; $('ask').showModal();
+  return new Promise(done => {
+    const close = v => { $('ask').close(); done(v); };
+    $('ask-yes').onclick = () => close(true); $('ask-no').onclick = () => close(false);
+    $('ask').oncancel = () => done(false);
+  });
+}
+function confirmed(text, fn, needed = () => true, question = text + '?') {
+  return button(text, async () => { if (!needed() || await ask(question)) fn(); }, 'btn btn-danger');
+}
+const quality = t => t.bit_depth ? `${t.format} ${t.bit_depth}/${t.sample_rate / 1000}` : t.format;
+
+function render(s) {
+  const c = s.counts;
+  $('counts').replaceChildren(...[['Tracks', c.tracks], ['Albums', c.albums], ['Artists', c.artists], ['Missing tags', c.review]].map(([name, n]) => {
+    const d = el('div', '', 'stat-box'); d.append(el('div', n, 'v'), el('div', name, 'l')); return d;
+  }));
+  $('url').value = s.manifest_url; $('sub').value = s.subsonic_url; $('user').value = s.username; $('pass').value = s.app_password;
+  $('enabled').textContent = s.enabled ? 'Music is on' : 'Music is off';
+  $('auto').textContent = s.auto_index ? 'Auto index is on' : 'Auto index is off';
+  $('channels').replaceChildren(...(s.channels.length ? s.channels.map(ch => {
+    const card = el('div', '', 'channel'), info = el('div', '', 'grow');
+    info.append(el('div', ch.name, 'clip'), el('div', `${ch.tracks} tracks`, 'hint'), el('div', ch.id, 'hint font-mono clip'));
+    card.append(el('div', ([...ch.name][0] || '#').toUpperCase(), 'avatar'), info,
+      confirmed('Remove', () => act('DELETE', 'channels/' + ch.id), undefined, `Remove ${ch.name} and its ${ch.tracks} tracks from the library? Files in Telegram stay.`));
+    return card;
+  }) : [el('p', 'No channels yet.', 'hint')]));
+  chips();
+}
+
+function chips() {
+  if (chosen === null) chosen = new Set(state.channels.map(c => c.id));
+  $('channel-list').replaceChildren(...(state.channels.length ? state.channels.map(ch => {
+    const label = el('label', '', 'chip' + (chosen.has(ch.id) ? ' selected' : '')), box = el('input'), info = el('div', '', 'grow');
+    box.type = 'checkbox'; box.checked = chosen.has(ch.id);
+    box.onchange = () => { box.checked ? chosen.add(ch.id) : chosen.delete(ch.id); chips(); };
+    info.append(el('div', ch.name, 'c-name clip'), el('div', ch.id, 'c-id'));
+    label.style.marginTop = 0; label.append(box, info); return label;
+  }) : [el('p', 'Add a channel first.', 'hint')]));
+}
+
+function renderScan(s) {
+  scanState = s;
+  const on = s.status === 'running';
+  $('scan-pill').textContent = s.status; $('scan-pill').className = 'status-pill status-' + s.status;
+  const name = s.current_name || '';
+  $('scan-current').textContent = on ? `Scanning ${name}, message ${s.current_id}${s.target_id ? ' of ' + s.target_id : ''}` : s.status === 'idle' ? 'No scan running' : `Last scan: ${name}`;
+  $('scan-elapsed').textContent = s.elapsed + 's';
+  $('scan-bar').className = 'progress-fill' + (on && !s.target_id ? ' indeterminate' : '');
+  $('scan-bar').style.width = s.status === 'completed' ? '100%' : s.target_id ? Math.min(100, 100 * s.current_id / s.target_id) + '%' : '0';
+  for (const [k, v] of Object.entries(s.counters)) $('sc-' + k).textContent = v;
+  $('scan-error').textContent = s.error;
+  $('scan-start').disabled = $('rescan').disabled = on; $('scan-cancel').disabled = !on;
+  $('scan-start-label').textContent = ['cancelled', 'error'].includes(s.status) && s.pending.length ? 'Resume Scan' : 'Start Scan';
+}
+async function scanPoll() {
+  const s = await request('GET', 'scan');
+  if (s) { const was = scanState?.status; renderScan(s); if (was === 'running' && s.status !== 'running') act('GET', 'state'); }
+}
+async function scanStart(mode) {
+  const s = await request('POST', 'scan', {channels: [...chosen], mode});
+  if (s) renderScan(s);
+}
+
+async function recent() {
+  const data = await request('GET', 'tracks');
+  if (!data) return;
+  $('recent').replaceChildren(...data.tracks.slice(0, 8).map(t => { const tr = el('tr'); [t.title, t.artist, quality(t)].forEach(v => tr.append(el('td', v))); return tr; }));
+}
+const PREVIEW = 12;
+let layout = 'grid';
+function cover(id, name, round, url) {
+  const fallback = el('div', ([...name][0] || '?').toUpperCase(), 'art' + (round ? ' round' : ''));
+  if (!id && !url) return fallback;
+  const img = el('img', '', 'art' + (round ? ' round' : ''));
+  img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer'; img.src = id ? '/api/art/' + id : url; img.onerror = () => img.replaceWith(fallback);
+  return img;
+}
+function tile(href, art, title, sub) {
+  const a = el('a', '', 'tile'), text = el('div', '', 'grow');
+  a.href = href; a.title = title;
+  text.append(el('div', title, 'clip'), el('div', sub, 'hint clip'));
+  a.append(art, text); return a;
+}
+const releaseTile = r => tile('#library/release/' + r.id, cover(r.cover, r.title, false, r.image), r.title,
+  [r.date.slice(0, 4), `${r.tracks} track${r.tracks === 1 ? '' : 's'}`].filter(Boolean).join(' · '));
+
+async function artistList() {
+  const data = await request('GET', 'artists?q=' + encodeURIComponent($('artist-q').value));
+  if (!data) return;
+  $('layout').textContent = layout === 'grid' ? 'List view' : 'Grid view';
+  const box = el('div', '', 'tiles' + (layout === 'list' ? ' list' : ''));
+  box.append(...data.artists.map(a => tile('#library/artist/' + a.id, cover(null, a.name, true, a.image), a.name, `${a.releases} release${a.releases === 1 ? '' : 's'}`)));
+  $('artists').replaceChildren(data.artists.length ? box : el('p', 'No artists yet. Add a channel and scan it from Tools.', 'hint'));
+}
+
+async function artistPage(id) {
+  const a = await request('GET', 'artists/' + id);
+  if (!a) return [];
+  const head = el('div', '', 'hero'), title = el('div', '', 'grow');
+  const name = el('input', '', 'field'); name.value = a.name; name.setAttribute('aria-label', 'Artist name');
+  const form = el('div', '', 'row'); form.hidden = true;
+  form.append(name, button('Save name', async () => {
+    const done = await request('PUT', `artists/${id}/name`, {name: name.value});
+    if (done) { if (done.id === id) library(); else location.hash = 'library/artist/' + done.id; }
+  }, 'btn btn-primary'));
+  title.append(el('p', 'Artist', 'label-caps'), el('h2', a.name, 'page-title'), button('Rename', () => form.hidden = !form.hidden), form);
+  head.append(cover(null, a.name, true, a.image), title);
+  return [head, ...a.shelves.map(s => {
+    const card = el('div', '', 'surface-card panel'), bar = el('h2'), shelf = el('div', '', 'shelf');
+    bar.append(el('span', `${s.title} (${s.releases.length})`));
+    const fill = all => { shelf.classList.toggle('open', all); shelf.replaceChildren(...s.releases.slice(0, all ? undefined : PREVIEW).map(releaseTile)); };
+    const more = button('See all', () => { const all = !shelf.classList.contains('open'); fill(all); more.textContent = all ? 'Show less' : 'See all'; });
+    if (s.releases.length > 4) bar.append(more);
+    fill(false); card.append(bar, shelf); return card;
+  })];
+}
+
+const clock = s => s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : '';
+const TYPES = [['album', 'Album'], ['single', 'Single'], ['ep', 'EP'], ['soundtrack', 'Soundtrack'], ['other', 'Other']];
+
+async function releasePage(id) {
+  const r = await request('GET', 'releases/' + id);
+  if (!r) return [];
+  const head = el('div', '', 'hero'), info = el('div', '', 'grow');
+  const by = el('div', '', 'row');
+  by.append(...r.artists.map(a => { const l = el('a', a.name, 'btn btn-ghost'); l.href = '#library/artist/' + a.id; return l; }));
+  const label = TYPES.find(t => t[0] === r.type)[1];
+  info.append(el('p', [label, r.date].filter(Boolean).join(' · '), 'label-caps'), el('h2', r.title, 'page-title'), by);
+  head.append(cover(r.cover, r.title, false, r.image), info);
+
+  const fix = el('div', '', 'surface-card panel'), title = el('input', '', 'field'), type = el('select', '', 'field');
+  title.value = r.title; title.setAttribute('aria-label', 'Release title'); type.setAttribute('aria-label', 'Release type');
+  type.append(...TYPES.map(([v, t]) => { const o = el('option', t); o.value = v; o.selected = v === r.type; return o; }));
+  const row = el('div', '', 'row');
+  row.append(title, type, button('Save', async () => {
+    const done = await request('PATCH', 'releases/' + id, {title: title.value, release_type: type.value});
+    if (done) { toast('Saved', 'success'); if (done.id === id) library(); else location.hash = 'library/release/' + done.id; }
+  }, 'btn btn-primary'));
+  fix.append(el('h2', 'Correct this release'), row);
+
+  const list = el('div', '', 'surface-card panel'), table = el('table'), body = el('tbody');
+  const discs = new Set(r.tracks.map(t => t.disc_no || 1)).size > 1;
+  body.append(...r.tracks.map(t => {
+    const tr = el('tr');
+    [discs ? `${t.disc_no || 1}.${t.track_no ?? '-'}` : t.track_no ?? '-', t.title, t.artist, clock(t.duration), t.available ? quality(t) : 'Not in library'].forEach(v => tr.append(el('td', v)));
+    if (!t.available) tr.style.opacity = .5;
+    return tr;
+  }));
+  table.append(body); list.append(table);
+  return [head, list, fix];
+}
+
+let drawing = 0;
+async function library() {
+  const [, kind, id] = location.hash.slice(1).split('/');
+  const turn = ++drawing;
+  $('lib-list').hidden = !!kind; $('lib-detail').hidden = !kind;
+  if (!kind) return artistList();
+  $('lib-detail').replaceChildren(el('p', 'Loading…', 'hint'));
+  const nodes = await (kind === 'artist' ? artistPage(id) : releasePage(id));
+  //----- A slower, older page must not overwrite a newer one
+  if (turn === drawing) $('lib-detail').replaceChildren(...nodes);
+}
+
+let md = {};
+async function mdPost(action, body) { if (await request('POST', 'metadata/' + action, body)) { toast('Done', 'success'); metadata(); } }
+async function metadata() {
+  const s = await request('GET', 'metadata');
+  if (!s) return;
+  md = s;
+  if (document.activeElement !== $('md-contact')) $('md-contact').value = s.contact;
+  $('md-toggle').textContent = s.enabled ? 'Turn lookup off' : 'Turn lookup on';
+  $('md-unknown').textContent = s.show_unidentified ? 'Hide unidentified releases from the library' : 'Show unidentified releases in the library';
+  $('md-counts').replaceChildren(...[['resolved', 'Matched'], ['needs_review', 'To review'], ['unmatched', 'Unmatched'], ['failed', 'Failed'], ['waiting', 'Waiting']].map(([k, n]) => {
+    const d = el('div', '', 'stat-box'); d.append(el('div', s.counts[k], 'v'), el('div', n, 'l')); return d;
+  }));
+  const y = s.discovery;
+  $('yt-toggle').textContent = y.enabled ? 'Turn discovery off' : 'Turn discovery on';
+  $('yt-counts').replaceChildren(...[['identified', 'Artists found'], ['matched', 'Releases matched'], ['not_found', 'Artists not found'], ['waiting', 'Artists waiting']].map(([k, n]) => {
+    const d = el('div', '', 'stat-box'); d.append(el('div', y[k], 'v'), el('div', n, 'l')); return d;
+  }));
+  $('yt-provider').textContent = y.provider.paused_for ? `YouTube Music paused for ${y.provider.paused_for}s: ${y.provider.last_error}` : '';
+  $('yt-choose').replaceChildren(...y.choose.map(a => {
+    const row = el('div', '', 'row');
+    row.append(el('span', `Several artists are called ${a.name}:`, 'hint grow'), ...a.candidates.flatMap((c, i) => {
+      const view = el('a', `View ${i + 1}`, 'btn btn-ghost');
+      view.href = 'https://music.youtube.com/channel/' + encodeURIComponent(c.id); view.target = '_blank'; view.rel = 'noopener noreferrer';
+      return [view, button(`Use ${i + 1}`, () => mdPost('artist', {key: a.key, group_id: c.id}))];
+    }));
+    return row;
+  }));
+  $('md-provider').textContent = s.provider.paused_for ? `MusicBrainz paused for ${s.provider.paused_for}s: ${s.provider.last_error}` : '';
+  //----- Do not redraw while a link is being typed
+  if ($('md-review').contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+  $('md-review').replaceChildren(...(s.review.length ? s.review.map(r => {
+    const box = el('div', '', 'channel'), info = el('div', '', 'grow');
+    info.append(el('div', r.album), el('div', `${r.artist} · ${r.tracks} tracks · ${r.reason || r.status}`, 'hint'));
+    for (const c of r.candidates.slice(0, 3)) {
+      const row = el('div', '', 'row'), view = el('a', 'View', 'btn btn-ghost');
+      view.href = 'https://musicbrainz.org/release-group/' + encodeURIComponent(c.group_id); view.target = '_blank'; view.rel = 'noopener noreferrer';
+      row.append(el('span', `${c.title} · ${c.artist} · ${c.type} ${c.date.slice(0, 4)} · ${Math.round(c.score * 100)}%`, 'hint grow'), view,
+        button('Use this', () => mdPost('accept', {key: r.key, group_id: c.group_id})));
+      info.append(row);
+    }
+    const row = el('div', '', 'row'), link = el('input', '', 'field');
+    link.placeholder = 'Or paste a MusicBrainz release link';
+    row.append(link, button('Use link', () => mdPost('accept', {key: r.key, link: link.value})),
+      button('Keep my tags', () => mdPost('reject', {key: r.key})), button('Retry', () => mdPost('retry', {key: r.key})));
+    info.append(row); box.append(info); return box;
+  }) : [el('p', 'Nothing to review.', 'hint')]));
+}
+async function mdSave(body) { if (await request('PUT', 'metadata', body)) metadata(); }
+
+async function manage() {
+  const data = await request('GET', `tracks?q=${encodeURIComponent($('q').value)}&status=${$('status').value}&page=${page}`);
+  if (!data) return;
+  $('pageinfo').textContent = `${data.total} tracks, page ${page + 1}`;
+  $('prev').disabled = page === 0; $('next').disabled = (page + 1) * data.size >= data.total;
+  $('tracks').replaceChildren(...data.tracks.map(t => {
+    const tr = el('tr');
+    [t.title, t.artist, t.album, quality(t)].forEach(v => tr.append(el('td', v)));
+    const td = el('td');
+    td.append(button('Edit', () => editor(t)), button(t.status === 'hidden' ? 'Restore' : 'Hide', async () => {
+      if (await request('PUT', `tracks/${t.id}/hidden`, {hidden: t.status !== 'hidden'})) manage();
+    }));
+    tr.append(td); return tr;
+  }));
+}
+
+function editor(t) {
+  const box = $('editor'), inputs = {};
+  box.replaceChildren(el('b', 'Edit tags'));
+  for (const f of ['title', 'artist', 'album', 'album_artist', 'genre', 'year', 'track_no', 'disc_no', 'duration']) {
+    const label = el('label', f === 'duration' ? 'duration (seconds)' : f.replace('_', ' '), 'hint'), input = el('input', '', 'field');
+    if (['year', 'track_no', 'disc_no', 'duration'].includes(f)) input.type = 'number';
+    input.value = t[f] ?? ''; inputs[f] = input; label.append(input); box.append(label);
+  }
+  const row = el('div', '', 'row');
+  row.append(button('Save', async () => {
+    const body = {};
+    //----- Only changed fields become manual overrides
+    for (const [f, input] of Object.entries(inputs)) {
+      if (input.value === String(t[f] ?? '')) continue;
+      body[f] = input.type === 'number' ? (input.value ? Number(input.value) : null) : input.value;
+    }
+    if (await request('PATCH', 'tracks/' + t.id, body)) { box.hidden = true; manage(); act('GET', 'state'); }
+  }, 'btn btn-primary'), button('Cancel', () => box.hidden = true));
+  box.append(row); box.hidden = false; box.scrollIntoView();
+}
+
+async function system() {
+  const s = await request('GET', 'system');
+  if (!s) return;
+  $('streams').replaceChildren(...(s.streams.length ? s.streams.map(t => el('div', t)) : [el('div', 'Nothing is playing.')]));
+  if (location.hash !== '#settings') return;
+  $('baseurl').value = s.base_url; $('adminuser').value = s.username; $('limit').value = s.limit_mb;
+  $('version').textContent = 'Version ' + s.version;
+  $('tgstatus').textContent = `Userbot: ${s.userbot ? 'connected' : 'not connected'}. Helper bots: ${s.helpers}.`;
+  $('theme').replaceChildren(el('option', 'Choose a theme'), ...s.themes.map(n => el('option', n)));
+  $('storages').replaceChildren(...s.storages.map(d => {
+    const row = el('div', '', 'row');
+    row.append(el('span', `${d.address} : ${d.online ? d.size_mb + ' MB' : 'offline'}${d.active ? ' (active)' : ''}`));
+    if (!d.active) row.append(button('Make active', () => job('POST', `storage/${d.id}/activate`)));
+    row.append(confirmed('Drain', () => job('POST', `storage/${d.id}/drain`)));
+    if (!d.env) row.append(confirmed('Remove', () => job('POST', `storage/${d.id}/remove`)));
+    return row;
+  }));
+}
+
+async function job(method, path, body) {
+  $('note').textContent = 'Working...';
+  const data = await request(method, path, body);
+  $('note').textContent = data ? (data.message || 'Saved') : '';
+  if (data) system();
+  return data;
+}
+
+$('savegeneral').onclick = async () => {
+  const done = await job('PUT', 'system', {base_url: $('baseurl').value, username: $('adminuser').value, current_password: $('curpass').value, new_password: $('newpass').value});
+  if (done) { $('curpass').value = $('newpass').value = ''; act('GET', 'state'); }
+};
+$('theme').onchange = () => { document.cookie = `theme=${encodeURIComponent($('theme').value)};path=/;max-age=31536000;samesite=lax`; location.reload(); };
+$('adduri').onclick = async () => { if (await job('POST', 'storage', {uri: $('uri').value})) $('uri').value = ''; };
+$('savelimit').onclick = () => job('PUT', 'storage', {limit_mb: Number($('limit').value)});
+document.querySelectorAll('[data-tg]').forEach(b => b.onclick = async () => {
+  const input = $('tg-' + b.dataset.tg);
+  if (await job('POST', 'telegram/' + b.dataset.tg, {value: input ? input.value : ''}) && input) input.value = '';
+});
+$('restart').onclick = () => job('POST', 'restart');
+document.querySelectorAll('[data-tool]').forEach(b => b.onclick = async () => {
+  $('toolout').textContent = 'Working...';
+  const data = await request('POST', 'tools/' + b.dataset.tool);
+  $('toolout').textContent = data ? [data.message, ...(data.lines || [])].join('\n') : '';
+});
+$('loadlogs').onclick = async () => { const d = await request('GET', 'logs'); if (d) $('logs').textContent = d.lines.join('\n'); };
+$('restore').onchange = async () => {
+  const file = $('restore').files[0];
+  if (!file || !window.FileReader) return;
+  let body;
+  try { body = JSON.parse(await file.text()); } catch { $('msg').textContent = 'That file is not a backup'; return; }
+  const data = await request('POST', 'restore', body);
+  if (data) $('toolout').textContent = data.message;
+  $('restore').value = '';
+};
+
+async function system() {
+  const s = await request('GET', 'system');
+  if (!s) return;
+  $('streams').replaceChildren(...(s.streams.length ? s.streams.map(t => el('div', t)) : [el('div', 'Nothing is playing.')]));
+  if (location.hash !== '#settings') return;
+  $('baseurl').value = s.base_url; $('adminuser').value = s.username; $('limit').value = s.limit_mb;
+  $('version').textContent = 'Version ' + s.version;
+  $('tgstatus').textContent = `User session (optional): ${s.userbot ? 'connected' : 'not connected'}. Helper bots: ${s.helpers}.`;
+  $('theme').replaceChildren(el('option', 'Choose a theme'), ...s.themes.map(n => el('option', n)));
+  $('storages').replaceChildren(...s.storages.map(d => {
+    const row = el('div', '', 'row');
+    row.append(el('span', `${d.address} : ${d.online ? d.size_mb + ' MB' : 'offline'}${d.active ? ' (active)' : ''}`));
+    if (!d.active) row.append(button('Make active', () => job('POST', `storage/${d.id}/activate`)));
+    row.append(confirmed('Drain', () => job('POST', `storage/${d.id}/drain`)));
+    if (!d.env) row.append(confirmed('Remove', () => job('POST', `storage/${d.id}/remove`)));
+    return row;
+  }));
+}
+
+async function job(method, path, body) {
+  $('note').textContent = 'Working...';
+  const data = await request(method, path, body);
+  $('note').textContent = data ? (data.message || 'Saved') : '';
+  if (data) system();
+  return data;
+}
+
+$('savegeneral').onclick = async () => {
+  const done = await job('PUT', 'system', {base_url: $('baseurl').value, username: $('adminuser').value, current_password: $('curpass').value, new_password: $('newpass').value});
+  if (done) { $('curpass').value = $('newpass').value = ''; act('GET', 'state'); }
+};
+$('theme').onchange = () => { document.cookie = `theme=${encodeURIComponent($('theme').value)};path=/;max-age=31536000;samesite=lax`; location.reload(); };
+$('adduri').onclick = async () => { if (await job('POST', 'storage', {uri: $('uri').value})) $('uri').value = ''; };
+$('savelimit').onclick = () => job('PUT', 'storage', {limit_mb: Number($('limit').value)});
+document.querySelectorAll('[data-tg]').forEach(b => b.onclick = async () => {
+  const input = $('tg-' + b.dataset.tg);
+  if (await job('POST', 'telegram/' + b.dataset.tg, {value: input ? input.value : ''}) && input) input.value = '';
+});
+$('restart').onclick = () => job('POST', 'restart');
+document.querySelectorAll('[data-tool]').forEach(b => b.onclick = async () => {
+  $('toolout').textContent = 'Working...';
+  const data = await request('POST', 'tools/' + b.dataset.tool);
+  $('toolout').textContent = data ? [data.message, ...(data.lines || [])].join('\n') : '';
+});
+$('loadlogs').onclick = async () => { const d = await request('GET', 'logs'); if (d) $('logs').textContent = d.lines.join('\n'); };
+$('restore').onchange = async () => {
+  const file = $('restore').files[0];
+  if (!file || !window.FileReader) return;
+  let body;
+  try { body = JSON.parse(await file.text()); } catch { $('msg').textContent = 'That file is not a backup'; return; }
+  const data = await request('POST', 'restore', body);
+  if (data) $('toolout').textContent = data.message;
+  $('restore').value = '';
+};
+
+function show() {
+  const name = location.hash.slice(1).split('/')[0] || 'home';
+  document.querySelectorAll('[data-page]').forEach(p => p.hidden = p.dataset.page !== name);
+  document.querySelectorAll('.rail-item, .dock-item[href], .sheet-link').forEach(a => a.hash === '#' + (['manage', 'metadata'].includes(name) ? 'library' : name) ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  const at = ['home', 'library', 'channels', 'tools'].indexOf(['manage', 'metadata'].includes(name) ? 'library' : name);
+  $('dock-pill').style.transform = `translateX(${(at < 0 ? 4 : at) * 100}%)`;
+  sheet(false); window.scrollTo(0, 0);
+  if (name === 'library') library();
+  if (name === 'manage') manage();
+  if (name === 'metadata') metadata();
+  if (name === 'home') recent();
+  if (name === 'tools') scanPoll();
+  if (name === 'home' || name === 'settings') system();
+}
+function sheet(open) { $('sheet').classList.toggle('open', open); $('scrim').classList.toggle('open', open); }
+$('more-btn').onclick = () => sheet(!$('sheet').classList.contains('open'));
+$('scrim').onclick = () => sheet(false);
+$('select-all').onclick = () => { chosen = new Set(state.channels.map(c => c.id)); chips(); };
+$('select-none').onclick = () => { chosen = new Set(); chips(); };
+$('scan-start').onclick = () => scanStart('scan');
+$('rescan').onclick = async () => { if (await ask('Wipe the selected channels from the library and index them again? Your edits, stars and play counts are kept.')) scanStart('rescan'); };
+$('scan-cancel').onclick = async () => { const s = await request('POST', 'scan/cancel'); if (s) renderScan(s); };
+$('add').onclick = async () => { if (await act('POST', 'channels', {chat_id: $('chat').value})) { chosen = null; chips(); $('chat').value = ''; toast('Channel added', 'success'); } };
+$('enabled').onclick = () => act('PUT', 'settings', {enabled: !state.enabled});
+$('auto').onclick = () => act('PUT', 'settings', {auto_index: !state.auto_index});
+for (const [id, method, path] of [['gen', 'POST', 'key'], ['revoke', 'DELETE', 'key'], ['genpass', 'POST', 'password'], ['droppass', 'DELETE', 'password']]) {
+  const old = $(id), b = confirmed(old.textContent, () => act(method, path), () => !!(path === 'key' ? state.manifest_url : state.app_password));
+  b.className = old.className; old.replaceWith(b); b.id = id;
+}
+document.querySelectorAll('[data-show]').forEach(b => b.onclick = () => { const i = $(b.dataset.show); i.type = i.type === 'password' ? 'text' : 'password'; b.textContent = i.type === 'password' ? 'Show' : 'Hide'; });
+document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => navigator.clipboard.writeText($(b.dataset.copy).value).then(() => toast('Copied', 'success'), () => toast('Copy failed. Press Show and copy by hand.')));
+$('q').oninput = () => { page = 0; clearTimeout(window.timer); window.timer = setTimeout(manage, 300); };
+$('status').onchange = () => { page = 0; manage(); };
+$('prev').onclick = () => { page--; manage(); };
+$('next').onclick = () => { page++; manage(); };
+window.onhashchange = show;
+$('md-save').onclick = () => mdSave({contact: $('md-contact').value});
+$('md-toggle').onclick = () => mdSave({contact: $('md-contact').value, enabled: !md.enabled});
+$('yt-toggle').onclick = () => mdSave({discovery: !md.discovery.enabled});
+$('md-unknown').onclick = () => mdSave({show_unidentified: !md.show_unidentified});
+$('md-retry').onclick = async () => { if (await ask('Look up every release again? Matches you chose stay.')) mdPost('retry-all', {}); };
+setInterval(() => { if (location.hash === '#metadata') metadata(); }, 5000);
+$('artist-q').oninput = () => { clearTimeout(window.artistTimer); window.artistTimer = setTimeout(artistList, 300); };
+$('layout').onclick = () => { layout = layout === 'grid' ? 'list' : 'grid'; artistList(); };
+act('GET', 'state').then(show);
+setInterval(() => { if (location.hash === '#tools' || scanState?.status === 'running') scanPoll(); }, 2000);
+</script>
+</body>
+</html>
