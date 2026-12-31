@@ -110,10 +110,17 @@ def build(tracks: list, renames: dict) -> dict:
 
 
 async def load() -> dict:
-    return build(await store.ready_tracks(), await store.artist_names())
+    from app.music import resolver
+
+    tracks = resolver.apply(await store.ready_tracks(), await store.resolutions())
+    return build(tracks, await store.artist_names())
 
 
 def cover_of(release: dict, art: set):
+    for t in release["tracks"]:
+        matched = t.get("resolution")
+        if matched and "rg-" + matched["group_id"] in art:
+            return "rg-" + matched["group_id"]
     return next((t["album_id"] for t in release["tracks"] if t["album_id"] in art), None)
 
 

@@ -4,7 +4,7 @@ from pyrogram.handlers import DeletedMessagesHandler, MessageHandler
 
 import asyncio
 
-from app.music import indexer, live, scanner, store
+from app.music import indexer, live, resolver, scanner, store
 from app.telegram.clients import tg
 
 
@@ -18,3 +18,4 @@ async def init_music() -> None:
     await scanner.resume()
     #----- Kept so the task is not garbage collected
     _tasks.append(asyncio.create_task(indexer.retry_loop()))
+    _tasks.append(asyncio.create_task(resolver.loop()))

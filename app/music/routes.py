@@ -9,7 +9,8 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app.core.settings import settings
-from app.music import catalog, scanner, signing, store
+from app.music import catalog, resolver, scanner, signing, store
+from app.music.providers import Unavailable, musicbrainz
 from app.music.text import normalize
 from app.telegram import streamer
 from app.telegram.clients import tg
@@ -220,18 +221,25 @@ async def art(album_id: str, _=Depends(require_auth)):
 
 @router.get("/api/artists")
 async def artists(q: str = "", _=Depends(require_auth)):
-    lib, art = await catalog.load(), await store.art_ids()
+    lib, art, shown = await catalog.load(), await store.art_ids(), await _shelf_types()
     words = normalize(q).split()
     out = []
     for a in lib["artists"].values():
         #----- Original spellings stay searchable after a rename
         haystack = " ".join([normalize(a["name"]), *a["keys"]])
         if all(w in haystack for w in words):
-            releases = [lib["releases"][r] for r in a["releases"]]
+            releases = [lib["releases"][r] for r in a["releases"] if lib["releases"][r]["type"] in shown]
+            if not releases:
+                continue
             covers = (catalog.cover_of(r, art) for r in catalog.newest_first(releases))
             out.append({"id": a["id"], "name": a["name"], "releases": len(releases),
                         "cover": next((c for c in covers if c), None)})
     return {"artists": sorted(out, key=lambda a: a["name"].casefold())}
+
+
+async def _shelf_types() -> list:
+    show = (await store.get_config()).get("show_unidentified", True)
+    return [kind for kind, _ in catalog.SHELVES if show or kind != "other"]
 
 
 def _find(items: dict, key: str, what: str) -> dict:
@@ -242,11 +250,11 @@ def _find(items: dict, key: str, what: str) -> dict:
 
 @router.get("/api/artists/{artist_id}")
 async def artist_page(artist_id: str, _=Depends(require_auth)):
-    lib, art = await catalog.load(), await store.art_ids()
+    lib, art, shown = await catalog.load(), await store.art_ids(), await _shelf_types()
     found = _find(lib["artists"], artist_id, "Artist")
     mine = catalog.newest_first([lib["releases"][r] for r in found["releases"]])
     shelves = [{"type": kind, "title": title, "releases": [catalog.card(r, art) for r in mine if r["type"] == kind]}
-               for kind, title in catalog.SHELVES]
+               for kind, title in catalog.SHELVES if kind in shown]
     return {"id": artist_id, "name": found["name"], "shelves": [s for s in shelves if s["releases"]]}
 
 
@@ -255,9 +263,112 @@ async def release_page(release_id: str, _=Depends(require_auth)):
     lib, art = await catalog.load(), await store.art_ids()
     release = _find(lib["releases"], release_id, "Release")
     fields = ("id", "title", "artist", "disc_no", "track_no", "duration", "format", "bit_depth", "sample_rate")
+    rows = [{**{f: t.get(f) for f in fields}, "available": True} for t in release["tracks"]]
+    matched = next((t["resolution"] for t in release["tracks"] if t.get("resolution")), None)
+    if matched:
+        #----- Songs on the release that you do not have are listed, and marked
+        have = {(t.get("disc_no") or 1, t.get("track_no")) for t in release["tracks"]}
+        rows += [{"title": r["title"], "artist": ", ".join(a["name"] for a in r["artists"]), "disc_no": r["disc"],
+                  "track_no": r["no"], "duration": r["duration"], "available": False}
+                 for r in matched["tracklist"] if (r["disc"], r["no"]) not in have]
+        rows.sort(key=lambda r: (r.get("disc_no") or 1, r.get("track_no") or 10_000))
     return {**catalog.card(release, art),
             "artists": [{"id": a, "name": lib["artists"][a]["name"]} for a in release["owners"]],
-            "tracks": [{f: t.get(f) for f in fields} for t in release["tracks"]]}
+            "musicbrainz": matched["group_id"] if matched else None, "tracks": rows}
+
+
+#----- Metadata review -----
+
+@router.get("/api/metadata")
+async def metadata_state(_=Depends(require_auth)):
+    cfg, tracks, done = await store.get_config(), await store.ready_tracks(), await store.resolutions()
+    groups = resolver.clusters(tracks)
+    review, counts = [], {"resolved": 0, "needs_review": 0, "unmatched": 0, "failed": 0, "waiting": 0}
+    for key, items in groups.items():
+        doc = done.get(key)
+        state = "waiting" if resolver.due(doc, items) else doc["status"]
+        counts[state] += 1
+        unsupported = state == "resolved" and doc["type"] == "other"
+        if state in ("needs_review", "unmatched", "failed") or unsupported:
+            review.append({"key": key, "album": items[0].get("album") or "(no album tag)",
+                           "artist": items[0].get("album_artist") or items[0].get("artist"), "tracks": len(items),
+                           "status": state, "reason": "Unsupported release type" if unsupported else doc.get("reason", ""),
+                           "candidates": [{k: c[k] for k in ("group_id", "title", "type", "date", "score")} |
+                                          {"artist": ", ".join(a["name"] for a in c["artists"])}
+                                          for c in doc.get("candidates", [])]})
+    return {"enabled": bool(cfg.get("metadata_enabled")), "contact": cfg.get("metadata_contact", ""),
+            "show_unidentified": cfg.get("show_unidentified", True), "counts": counts, "total": len(groups),
+            "provider": musicbrainz.status(), "review": sorted(review, key=lambda r: r["album"].casefold())[:100]}
+
+
+class Metadata(BaseModel):
+    enabled: bool | None = None
+    contact: str | None = None
+    show_unidentified: bool | None = None
+
+
+@router.put("/api/metadata")
+async def metadata_settings(body: Metadata, _=Depends(require_auth)):
+    values = {}
+    if body.contact is not None:
+        contact = body.contact.strip()
+        if contact and (not contact.isascii() or not contact.isprintable() or len(contact) > 200
+                        or not ("@" in contact or contact.startswith("http"))):
+            raise HTTPException(400, "Enter an email address or a web address")
+        values["metadata_contact"] = contact
+    if body.enabled is not None:
+        if body.enabled and not values.get("metadata_contact", (await store.get_config()).get("metadata_contact")):
+            raise HTTPException(400, "MusicBrainz requires a contact address first")
+        values["metadata_enabled"] = body.enabled
+    if body.show_unidentified is not None:
+        values["show_unidentified"] = body.show_unidentified
+    if values:
+        await store.set_config(**values)
+    return {"ok": True}
+
+
+class Choice(BaseModel):
+    key: str = ""
+    group_id: str = ""
+    link: str = ""
+
+
+@router.post("/api/metadata/{action}")
+async def metadata_action(action: str, body: Choice, _=Depends(require_auth)):
+    if action == "retry-all":
+        await store.clear_resolutions()
+        return {"ok": True}
+    items = resolver.clusters(await store.ready_tracks()).get(body.key)
+    if not items:
+        raise HTTPException(404, "That release is no longer in the library")
+    if action == "retry":
+        await store.clear_resolutions(body.key)
+        return {"ok": True}
+    if action == "reject":
+        await resolver.save(body.key, items, {"status": "unmatched", "reason": "Kept as tagged", "candidates": []},
+                            "", manual=True)
+        return {"ok": True}
+    if action != "accept":
+        raise HTTPException(404, "Unknown action")
+    contact = (await store.get_config()).get("metadata_contact")
+    if not contact:
+        raise HTTPException(400, "Set a contact address first")
+    pasted = resolver.UUID.search(body.link.lower())
+    try:
+        if pasted and "release-group" in body.link:
+            found = await resolver.from_group(items, pasted.group(0), contact)
+        elif pasted:
+            found = await resolver.from_release(items, pasted.group(0), contact)
+        elif resolver.UUID.fullmatch(body.group_id):
+            found = await resolver.from_group(items, body.group_id, contact)
+        else:
+            raise HTTPException(400, "Paste a MusicBrainz release link")
+    except Unavailable as e:
+        raise HTTPException(503, str(e))
+    if not found:
+        raise HTTPException(400, "MusicBrainz has no such release")
+    await resolver.save(body.key, items, {"status": "resolved", **found}, contact, manual=True)
+    return {"ok": True}
 
 
 class ReleaseEdit(BaseModel):

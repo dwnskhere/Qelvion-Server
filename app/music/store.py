@@ -219,6 +219,21 @@ async def rename_artist(keys: list, name: str) -> None:
         await _col("music_artist_names").update_one({"key": key}, {"$set": {"key": key, "name": name}}, upsert=True)
 
 
+#----- Metadata matches (in the tracking DB; rebuildable except the ones you chose) -----
+
+async def resolutions() -> dict:
+    return {d["key"]: d for d in await _col("music_resolutions").find({}, NO_ID).to_list(None)}
+
+
+async def save_resolution(doc: dict) -> None:
+    await _col("music_resolutions").replace_one({"key": doc["key"]}, doc, upsert=True)
+
+
+async def clear_resolutions(key: str = "") -> None:
+    #----- Without a key, everything you did not choose yourself is looked up again
+    await _col("music_resolutions").delete_many({"key": key} if key else {"manual": {"$ne": True}})
+
+
 #----- Cover art, one per album -----
 
 async def art_ids() -> set:

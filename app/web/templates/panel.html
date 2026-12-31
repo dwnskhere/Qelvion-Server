@@ -55,14 +55,26 @@
 </section>
 <section data-page="library" hidden>
 <div class="page-head"><div><h1 class="page-title">Library</h1><p class="page-sub">Your artists and their releases</p></div></div>
-<div class="stack"><div class="seg"><a href="#library" class="active"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage"><i class="fa-solid fa-pen"></i> Manage tracks</a></div>
+<div class="stack"><div class="seg"><a href="#library" class="active"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage"><i class="fa-solid fa-pen"></i> Manage tracks</a><a href="#metadata"><i class="fa-solid fa-wand-magic-sparkles"></i> Metadata</a></div>
 <div id="lib-list"><div class="row"><input class="field" id="artist-q" placeholder="Search artists"><button class="btn btn-ghost" id="layout" type="button"></button></div><div id="artists"></div></div>
 <div id="lib-detail" class="stack"></div>
 </div>
 </section>
 <section data-page="manage" hidden>
 <div class="page-head"><div><h1 class="page-title">Library</h1><p class="page-sub">Search and correct your tracks</p></div></div>
-<div class="stack"><div class="seg"><a href="#library"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage" class="active"><i class="fa-solid fa-pen"></i> Manage tracks</a></div><div class="row"><input class="field" id="q" placeholder="Search title, artist or album"><select class="field" id="status"><option value="">All visible</option><option value="needs_review">Missing tags</option><option value="hidden">Hidden</option></select></div><div class="surface-card panel" id="editor" hidden></div><div class="surface-card panel"><table><thead><tr><th>Title</th><th>Artist</th><th>Album</th><th>Quality</th><th></th></tr></thead><tbody id="tracks"></tbody></table></div><div class="row"><button class="btn btn-ghost" id="prev">Previous</button><span id="pageinfo" class="hint"></span><button class="btn btn-ghost" id="next">Next</button></div></div>
+<div class="stack"><div class="seg"><a href="#library"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage" class="active"><i class="fa-solid fa-pen"></i> Manage tracks</a><a href="#metadata"><i class="fa-solid fa-wand-magic-sparkles"></i> Metadata</a></div><div class="row"><input class="field" id="q" placeholder="Search title, artist or album"><select class="field" id="status"><option value="">All visible</option><option value="needs_review">Missing tags</option><option value="hidden">Hidden</option></select></div><div class="surface-card panel" id="editor" hidden></div><div class="surface-card panel"><table><thead><tr><th>Title</th><th>Artist</th><th>Album</th><th>Quality</th><th></th></tr></thead><tbody id="tracks"></tbody></table></div><div class="row"><button class="btn btn-ghost" id="prev">Previous</button><span id="pageinfo" class="hint"></span><button class="btn btn-ghost" id="next">Next</button></div></div>
+</section>
+<section data-page="metadata" hidden>
+<div class="page-head"><div><h1 class="page-title">Metadata</h1><p class="page-sub">Match your releases with MusicBrainz</p></div></div>
+<div class="stack"><div class="seg"><a href="#library"><i class="fa-solid fa-user"></i> Artists</a><a href="#manage"><i class="fa-solid fa-pen"></i> Manage tracks</a><a href="#metadata" class="active"><i class="fa-solid fa-wand-magic-sparkles"></i> Metadata</a></div>
+<div class="surface-card panel"><h2>Lookup</h2>
+<p class="hint">Album, artist and track names are sent to MusicBrainz. It asks every app for a contact address. Your files are never changed.</p>
+<label class="hint">Contact email or website<input class="field" id="md-contact"></label>
+<div class="row"><button class="btn btn-ghost" id="md-save">Save contact</button><button class="btn btn-primary" id="md-toggle"></button><button class="btn btn-ghost" id="md-retry">Look up again</button></div>
+<div class="row"><button class="btn btn-ghost" id="md-unknown"></button></div>
+<div class="stat-grid" id="md-counts" style="margin-top:1rem"></div><p class="hint" id="md-provider"></p></div>
+<div class="surface-card panel"><h2>Needs review</h2><div class="stack" id="md-review"></div></div>
+</div>
 </section>
 <section data-page="channels" hidden>
 <div class="page-head"><div><h1 class="page-title">Channels</h1><p class="page-sub">Where your music lives</p></div></div>
@@ -287,7 +299,8 @@ async function releasePage(id) {
   const discs = new Set(r.tracks.map(t => t.disc_no || 1)).size > 1;
   body.append(...r.tracks.map(t => {
     const tr = el('tr');
-    [discs ? `${t.disc_no || 1}.${t.track_no ?? '-'}` : t.track_no ?? '-', t.title, t.artist, clock(t.duration), quality(t)].forEach(v => tr.append(el('td', v)));
+    [discs ? `${t.disc_no || 1}.${t.track_no ?? '-'}` : t.track_no ?? '-', t.title, t.artist, clock(t.duration), t.available ? quality(t) : 'Not in library'].forEach(v => tr.append(el('td', v)));
+    if (!t.available) tr.style.opacity = .5;
     return tr;
   }));
   table.append(body); list.append(table);
@@ -305,6 +318,40 @@ async function library() {
   //----- A slower, older page must not overwrite a newer one
   if (turn === drawing) $('lib-detail').replaceChildren(...nodes);
 }
+
+let md = {};
+async function mdPost(action, body) { if (await request('POST', 'metadata/' + action, body)) { toast('Done', 'success'); metadata(); } }
+async function metadata() {
+  const s = await request('GET', 'metadata');
+  if (!s) return;
+  md = s;
+  if (document.activeElement !== $('md-contact')) $('md-contact').value = s.contact;
+  $('md-toggle').textContent = s.enabled ? 'Turn lookup off' : 'Turn lookup on';
+  $('md-unknown').textContent = s.show_unidentified ? 'Hide unidentified releases from the library' : 'Show unidentified releases in the library';
+  $('md-counts').replaceChildren(...[['resolved', 'Matched'], ['needs_review', 'To review'], ['unmatched', 'Unmatched'], ['failed', 'Failed'], ['waiting', 'Waiting']].map(([k, n]) => {
+    const d = el('div', '', 'stat-box'); d.append(el('div', s.counts[k], 'v'), el('div', n, 'l')); return d;
+  }));
+  $('md-provider').textContent = s.provider.paused_for ? `MusicBrainz paused for ${s.provider.paused_for}s: ${s.provider.last_error}` : '';
+  //----- Do not redraw while a link is being typed
+  if ($('md-review').contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+  $('md-review').replaceChildren(...(s.review.length ? s.review.map(r => {
+    const box = el('div', '', 'channel'), info = el('div', '', 'grow');
+    info.append(el('div', r.album), el('div', `${r.artist} · ${r.tracks} tracks · ${r.reason || r.status}`, 'hint'));
+    for (const c of r.candidates.slice(0, 3)) {
+      const row = el('div', '', 'row'), view = el('a', 'View', 'btn btn-ghost');
+      view.href = 'https://musicbrainz.org/release-group/' + encodeURIComponent(c.group_id); view.target = '_blank'; view.rel = 'noopener noreferrer';
+      row.append(el('span', `${c.title} · ${c.artist} · ${c.type} ${c.date.slice(0, 4)} · ${Math.round(c.score * 100)}%`, 'hint grow'), view,
+        button('Use this', () => mdPost('accept', {key: r.key, group_id: c.group_id})));
+      info.append(row);
+    }
+    const row = el('div', '', 'row'), link = el('input', '', 'field');
+    link.placeholder = 'Or paste a MusicBrainz release link';
+    row.append(link, button('Use link', () => mdPost('accept', {key: r.key, link: link.value})),
+      button('Keep my tags', () => mdPost('reject', {key: r.key})), button('Retry', () => mdPost('retry', {key: r.key})));
+    info.append(row); box.append(info); return box;
+  }) : [el('p', 'Nothing to review.', 'hint')]));
+}
+async function mdSave(body) { if (await request('PUT', 'metadata', body)) metadata(); }
 
 async function manage() {
   const data = await request('GET', `tracks?q=${encodeURIComponent($('q').value)}&status=${$('status').value}&page=${page}`);
@@ -456,12 +503,13 @@ $('restore').onchange = async () => {
 function show() {
   const name = location.hash.slice(1).split('/')[0] || 'home';
   document.querySelectorAll('[data-page]').forEach(p => p.hidden = p.dataset.page !== name);
-  document.querySelectorAll('.rail-item, .dock-item[href], .sheet-link').forEach(a => a.hash === '#' + (name === 'manage' ? 'library' : name) ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
-  const at = ['home', 'library', 'channels', 'tools'].indexOf(name === 'manage' ? 'library' : name);
+  document.querySelectorAll('.rail-item, .dock-item[href], .sheet-link').forEach(a => a.hash === '#' + (['manage', 'metadata'].includes(name) ? 'library' : name) ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  const at = ['home', 'library', 'channels', 'tools'].indexOf(['manage', 'metadata'].includes(name) ? 'library' : name);
   $('dock-pill').style.transform = `translateX(${(at < 0 ? 4 : at) * 100}%)`;
   sheet(false); window.scrollTo(0, 0);
   if (name === 'library') library();
   if (name === 'manage') manage();
+  if (name === 'metadata') metadata();
   if (name === 'home') recent();
   if (name === 'tools') scanPoll();
   if (name === 'home' || name === 'settings') system();
@@ -488,6 +536,11 @@ $('status').onchange = () => { page = 0; manage(); };
 $('prev').onclick = () => { page--; manage(); };
 $('next').onclick = () => { page++; manage(); };
 window.onhashchange = show;
+$('md-save').onclick = () => mdSave({contact: $('md-contact').value});
+$('md-toggle').onclick = () => mdSave({contact: $('md-contact').value, enabled: !md.enabled});
+$('md-unknown').onclick = () => mdSave({show_unidentified: !md.show_unidentified});
+$('md-retry').onclick = async () => { if (await ask('Look up every release again? Matches you chose stay.')) mdPost('retry-all', {}); };
+setInterval(() => { if (location.hash === '#metadata') metadata(); }, 5000);
 $('artist-q').oninput = () => { clearTimeout(window.artistTimer); window.artistTimer = setTimeout(artistList, 300); };
 $('layout').onclick = () => { layout = layout === 'grid' ? 'list' : 'grid'; artistList(); };
 act('GET', 'state').then(show);
