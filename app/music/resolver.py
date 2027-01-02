@@ -10,24 +10,16 @@ import time
 from difflib import SequenceMatcher
 
 from app.logger import LOGGER
-from app.music import catalog, store
+from app.music import store
+from app.music.canon import clusters
 from app.music.providers import Unavailable, musicbrainz
 from app.music.text import normalize
 
-VERSION = 1
+VERSION = 2
 ACCEPT, REVIEW, LEAD = 0.95, 0.75, 0.05
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 #----- Words that mark a different recording of the same song
 VERSIONS = ("live", "remix", "acoustic", "instrumental", "karaoke", "reprise", "unplugged", "demo")
-
-
-def clusters(tracks: list) -> dict:
-    out: dict = {}
-    for t in tracks:
-        #----- Without an album tag each track is looked at on its own
-        loose = not (t.get("album") or t.get("mb_release_group_id"))
-        out.setdefault("tr:" + t["id"] if loose else catalog._release_key(t), []).append(t)
-    return out
 
 
 def evidence(items: list) -> str:
@@ -65,12 +57,13 @@ def _artist_score(items: list, credits: list):
 
 
 def type_of(group: dict) -> str:
+    """The primary type decides the shelf; secondary types are kept beside it."""
     primary = (group.get("primary-type") or "").lower()
-    secondary = [s.lower() for s in group.get("secondary-types") or []]
-    if "soundtrack" in secondary:
-        return "soundtrack"
-    #----- Compilations, live albums and mixes are not passed off as ordinary albums
-    return primary if primary in ("album", "single", "ep") and not secondary else "other"
+    return primary if primary in ("album", "single", "ep") else "other"
+
+
+def secondary_of(group: dict) -> list:
+    return [s.lower() for s in group.get("secondary-types") or []]
 
 
 def tracklist(release: dict) -> list:
@@ -138,7 +131,7 @@ def _candidate(items: list, group: dict, release) -> dict:
     known = [(v, w) for v, w in signals.values() if v is not None]
     score = sum(v * w for v, w in known) / sum(w for _, w in known) if known else 0
     return {"group_id": group["id"], "release_id": (release or {}).get("id"), "title": group.get("title", ""),
-            "type": type_of(group), "artists": credits, "date": group.get("first-release-date", ""),
+            "type": type_of(group), "secondary": secondary_of(group), "artists": credits, "date": group.get("first-release-date", ""),
             "score": round(score, 3), "complete": all(v is not None for v, _ in signals.values()),
             "reasons": {k: round(v, 2) for k, (v, _) in signals.items() if v is not None}}
 
@@ -146,7 +139,7 @@ def _candidate(items: list, group: dict, release) -> dict:
 def _accepted(items: list, release: dict, candidate: dict) -> dict:
     listing = tracklist(release)
     return {"group_id": candidate["group_id"], "release_id": release["id"], "title": candidate["title"],
-            "type": candidate["type"], "date": candidate["date"] or release.get("date", ""),
+            "type": candidate["type"], "secondary": candidate["secondary"], "date": candidate["date"] or release.get("date", ""),
             "artists": candidate["artists"], "tracklist": listing, "matches": match_tracks(items, listing)}
 
 
@@ -256,6 +249,7 @@ async def run_one(contact: str) -> bool:
     except Unavailable as e:
         #----- The provider, not this release, is the problem: wait, then carry on
         LOGGER.warning(str(e))
+        await musicbrainz.save()
         await asyncio.sleep(min(e.wait, 900))
     except Exception as e:
         LOGGER.error(f"Metadata for {key} failed: {e}")
@@ -275,34 +269,3 @@ async def loop() -> None:
         except Exception as e:
             LOGGER.warning(f"Metadata worker: {e}")
         await asyncio.sleep(0.2 if busy else 30)
-
-
-#----- Overlay used by the library -----
-
-def apply(tracks: list, resolutions: dict) -> list:
-    """Copies of the tracks carrying their matched release. Your own edits always win."""
-    out = []
-    for key, items in clusters(tracks).items():
-        doc = resolutions.get(key)
-        if not doc or doc.get("status") != "resolved":
-            out += items
-            continue
-        for t in items:
-            own = t.get("override") or {}
-            copy = {**t, "mb_release_group_id": doc["group_id"], "album": doc["title"], "release_type": doc["type"],
-                    "release_date": doc["date"], "album_artists": [a["name"] for a in doc["artists"]],
-                    "mb_album_artist_ids": [a["id"] for a in doc["artists"] if a["id"]], "resolution": doc}
-            index = doc["matches"].get(t["id"])
-            if index is not None:
-                row = doc["tracklist"][index]
-                copy.update(track_no=row["no"], disc_no=row["disc"])
-                if row["artists"] and "artist" not in own:
-                    copy.update(artists=[a["name"] for a in row["artists"]],
-                                mb_artist_ids=[a["id"] for a in row["artists"] if a["id"]])
-            for field in ("album", "release_type", "track_no", "disc_no"):
-                if field in own:
-                    copy[field] = own[field]
-            if "album_artist" in own:
-                copy.update(album_artist=own["album_artist"], album_artists=[], mb_album_artist_ids=[])
-            out.append(copy)
-    return out

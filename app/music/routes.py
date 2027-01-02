@@ -1,15 +1,23 @@
+import asyncio
+import hashlib
 import hmac
+import io
 import os
+import re
 import secrets
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app.core.settings import settings
-from app.music import catalog, discovery, resolver, scanner, signing, store
+from app.core.database import db
+from app.logger import LOGGER
+from app.music import canon, discovery, library_search, resolver, scanner, signing, store
 from app.music.ytmusic import youtube
 from app.music.providers import Unavailable, musicbrainz
 from app.music.text import normalize
@@ -69,6 +77,24 @@ async def state(request: Request, _=Depends(require_auth)):
     return await _state(request)
 
 
+@router.get("/api/library/search")
+async def library(q: str = Query("", max_length=120), mode: Literal["artists", "albums", "songs"] = "artists",
+                  page: int = Query(0, ge=0, le=100_000), limit: int = Query(30, ge=1, le=100),
+                  _=Depends(require_auth)):
+    await _ready()
+    return await library_search.search(q, mode, page, limit)
+
+
+@router.get("/api/tracks/{track_id}")
+async def track(track_id: str, _=Depends(require_auth)):
+    found = await store.get_track(track_id)
+    if not found:
+        raise HTTPException(404, "Track not found")
+    fields = ("id", "title", "artist", "album", "album_artist", "genre", "year", "track_no", "disc_no",
+              "duration", "format", "status")
+    return {f: found.get(f) for f in fields}
+
+
 @router.get("/api/tracks")
 async def tracks(q: str = "", status: str = "", page: int = 0, _=Depends(require_auth)):
     rows, total = await store.browse(q, status if status in ("ready", "needs_review", "hidden") else "", max(page, 0))
@@ -96,7 +122,16 @@ async def edit(track_id: str, body: Edit, _=Depends(require_auth)):
         raise HTTPException(400, "Title cannot be empty")
     if not await store.edit_track(track_id, changes):
         raise HTTPException(404, "Track not found")
+    await _refresh()
     return {"ok": True}
+
+
+async def _refresh() -> None:
+    try:
+        await canon.rebuild()
+    except RuntimeError as e:
+        #----- The change is saved; the catalogue catches up when storage is back
+        LOGGER.warning(str(e))
 
 
 class Hidden(BaseModel):
@@ -108,9 +143,8 @@ class Hidden(BaseModel):
 async def hide(track_id: str, body: Hidden, _=Depends(require_auth)):
     if not await store.get_track(track_id):
         raise HTTPException(404, "Track not found")
-    await store.set_fields(track_id, status="hidden" if body.hidden else "needs_review")
-    if not body.hidden:
-        await store.edit_track(track_id, {})
+    await store.set_fields(track_id, hidden=body.hidden)
+    await _refresh()
     return {"ok": True}
 
 
@@ -210,70 +244,202 @@ async def drop_password(request: Request, _=Depends(require_auth)):
     return await _state(request)
 
 
-@router.get("/api/art/{album_id}")
-async def art(album_id: str, _=Depends(require_auth)):
-    found = await store.get_art(album_id)
+#----- Artist library: reads the stored catalogue, never the raw tracks -----
+
+SHELVES = {"album": "Albums", "single": "Singles", "ep": "EPs"}
+FIELD = {"album": "albums", "single": "singles", "ep": "eps"}
+
+
+def _col(name: str):
+    return db.tracking[name]
+
+
+async def _ready() -> None:
+    try:
+        await canon.fresh()
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+
+
+def _offset(cursor: str) -> int:
+    return int(cursor) if cursor.isdigit() else 0
+
+
+def _next(offset: int, limit: int, total: int):
+    return str(offset + limit) if offset + limit < total else None
+
+
+async def _doc(name: str, key: str, what: str) -> dict:
+    found = await _col(name).find_one({"_id": key})
     if not found:
-        raise HTTPException(404, "No cover")
-    return Response(bytes(found["data"]), media_type=found["mime"])
+        raise HTTPException(404, f"{what} not found")
+    return found
 
 
-#----- Artist library -----
+def _card(g: dict) -> dict:
+    return {"id": g["_id"], "title": g["title"], "type": g["type"], "secondary": g["secondary"], "date": g["date"],
+            "cover": g["cover"], "image": g["image"], "tracks": g["tracks"], "available": g["available"]}
+
 
 @router.get("/api/artists")
-async def artists(q: str = "", _=Depends(require_auth)):
-    lib, shown = await catalog.load(), await _shelf_types()
-    words = normalize(q).split()
-    out = []
-    for a in lib["artists"].values():
-        #----- Original spellings stay searchable after a rename
-        haystack = " ".join([normalize(a["name"]), *a["keys"]])
-        if all(w in haystack for w in words):
-            releases = [lib["releases"][r] for r in a["releases"] if lib["releases"][r]["type"] in shown]
-            if not releases:
-                continue
-            out.append({"id": a["id"], "name": a["name"], "releases": len(releases), "image": a["image"]})
-    return {"artists": sorted(out, key=lambda a: a["name"].casefold())}
+async def artists(q: str = "", cursor: str = "", limit: int = 40, sort: str = "name_asc", _=Depends(require_auth)):
+    await _ready()
+    mongo = {"$and": [{"search": {"$regex": re.escape(w)}} for w in normalize(q).split()[:8]]} if normalize(q) else {}
+    offset, limit = _offset(cursor), max(1, min(limit, 100))
+    total = await _col("music_artists").count_documents(mongo)
+    rows = await _col("music_artists").find(mongo).sort(
+        [("sort", -1 if sort == "name_desc" else 1), ("_id", 1)]).skip(offset).limit(limit).to_list(limit)
+    return {"total": total, "next_cursor": _next(offset, limit, total), "items": [
+        {"id": a["_id"], "name": a["name"], "image": a["image"], "album_count": a["albums"],
+         "single_count": a["singles"], "ep_count": a["eps"]} for a in rows]}
 
 
-async def _shelf_types() -> list:
-    show = (await store.get_config()).get("show_unidentified", True)
-    return [kind for kind, _ in catalog.SHELVES if show or kind != "other"]
-
-
-def _find(items: dict, key: str, what: str) -> dict:
-    if key not in items:
-        raise HTTPException(404, f"{what} not found")
-    return items[key]
+async def _releases(artist_id: str, kind: str, offset: int, limit: int) -> dict:
+    mongo = {"artist_ids": artist_id, "type": kind}
+    total = await _col("music_release_groups").count_documents(mongo)
+    rows = await _col("music_release_groups").find(mongo).sort(
+        [("date", -1), ("title", 1), ("_id", 1)]).skip(offset).limit(limit).to_list(limit)
+    return {"total": total, "next_cursor": _next(offset, limit, total), "items": [_card(g) for g in rows]}
 
 
 @router.get("/api/artists/{artist_id}")
 async def artist_page(artist_id: str, _=Depends(require_auth)):
-    lib, art, shown = await catalog.load(), await store.art_ids(), await _shelf_types()
-    found = _find(lib["artists"], artist_id, "Artist")
-    mine = catalog.newest_first([lib["releases"][r] for r in found["releases"]])
-    shelves = [{"type": kind, "title": title, "releases": [catalog.card(r, art) for r in mine if r["type"] == kind]}
-               for kind, title in catalog.SHELVES if kind in shown]
-    return {"id": artist_id, "name": found["name"], "image": found["image"], "shelves": [s for s in shelves if s["releases"]]}
+    await _ready()
+    found = await _doc("music_artists", artist_id, "Artist")
+    shelves = [{"type": kind, "title": title, **await _releases(artist_id, kind, 0, 12)}
+               for kind, title in SHELVES.items() if found[FIELD[kind]]]
+    return {"id": artist_id, "name": found["name"], "image": found["image"], "shelves": shelves,
+            "unsorted": found["unsorted"]}
 
 
-@router.get("/api/releases/{release_id}")
-async def release_page(release_id: str, _=Depends(require_auth)):
-    lib, art = await catalog.load(), await store.art_ids()
-    release = _find(lib["releases"], release_id, "Release")
-    fields = ("id", "title", "artist", "disc_no", "track_no", "duration", "format", "bit_depth", "sample_rate")
-    rows = [{**{f: t.get(f) for f in fields}, "available": True} for t in release["tracks"]]
-    matched = next((t["resolution"] for t in release["tracks"] if t.get("resolution")), None)
-    if matched:
-        #----- Songs on the release that you do not have are listed, and marked
-        have = {(t.get("disc_no") or 1, t.get("track_no")) for t in release["tracks"]}
-        rows += [{"title": r["title"], "artist": ", ".join(a["name"] for a in r["artists"]), "disc_no": r["disc"],
-                  "track_no": r["no"], "duration": r["duration"], "available": False}
-                 for r in matched["tracklist"] if (r["disc"], r["no"]) not in have]
-        rows.sort(key=lambda r: (r.get("disc_no") or 1, r.get("track_no") or 10_000))
-    return {**catalog.card(release, art),
-            "artists": [{"id": a, "name": lib["artists"][a]["name"]} for a in release["owners"]],
-            "source": matched.get("source", "musicbrainz") if matched else None, "tracks": rows}
+@router.get("/api/artists/{artist_id}/releases")
+async def artist_releases(artist_id: str, type: str = "album", cursor: str = "", limit: int = 24,
+                          _=Depends(require_auth)):
+    if type not in (*SHELVES, "unknown"):
+        raise HTTPException(400, "Unknown release type")
+    return await _releases(artist_id, type, _offset(cursor), max(1, min(limit, 60)))
+
+
+@router.get("/api/library/recordings/{recording_id}")
+async def recording(recording_id: str, _=Depends(require_auth)):
+    files = await _col("music_recording_assets").find({"recording_id": recording_id}).to_list(None)
+    if not files:
+        raise HTTPException(404, "Recording not found")
+    return {"versions": [{"id": f["_id"], "format": f["format"], "bit_depth": f["bit_depth"],
+                          "sample_rate": f["sample_rate"]} for f in sorted(files, key=canon._quality, reverse=True)]}
+
+
+@router.get("/api/releases/{group_id}")
+async def release_page(group_id: str, edition: str = "", _=Depends(require_auth)):
+    await _ready()
+    group = await _doc("music_release_groups", group_id, "Release")
+    editions = {e["_id"]: e for e in await _col("music_releases").find({"group_id": group_id}).to_list(None)}
+    chosen = editions.get(edition) or editions.get(group["default_edition"]) or next(iter(editions.values()))
+    wanted = [r["recording_id"] for r in chosen["tracks"] if r["recording_id"]]
+    files: dict = {}
+    for f in await _col("music_recording_assets").find({"recording_id": {"$in": wanted}}).to_list(None):
+        files.setdefault(f["recording_id"], []).append(
+            {k: f.get(k) for k in ("format", "bit_depth", "sample_rate")})
+    owners = await _col("music_artists").find({"_id": {"$in": group["artist_ids"]}}).to_list(None)
+    return {**_card(group), "edition": chosen["_id"],
+            "editions": [{"id": e["_id"], "title": e["title"], "date": e["date"], "tracks": len(e["tracks"])}
+                         for e in editions.values()],
+            "artists": [{"id": a["_id"], "name": a["name"]} for a in owners],
+            "rows": [{"disc_no": r["disc"], "track_no": r["no"], "title": r["title"], "artist": r["credits"],
+                      "duration": r["duration"], "available": bool(files.get(r["recording_id"])),
+                      "versions": files.get(r["recording_id"], [])} for r in chosen["tracks"]]}
+
+
+class ReleaseEdit(BaseModel):
+    title: str | None = None
+    release_type: str | None = None
+
+
+async def _assets(group_id: str) -> list:
+    return [a["_id"] for a in await _col("music_recording_assets").find({"group_id": group_id}).to_list(None)]
+
+
+@router.patch("/api/releases/{release_id}")
+async def edit_release(release_id: str, body: ReleaseEdit, _=Depends(require_auth)):
+    group = await _doc("music_release_groups", release_id, "Release")
+    changes = {}
+    if body.title and body.title.strip() and body.title.strip() != group["title"]:
+        changes["album"] = body.title.strip()[:300]
+    if body.release_type:
+        if body.release_type not in (*SHELVES, "other"):
+            raise HTTPException(400, "Unknown release type")
+        changes["release_type"] = body.release_type
+    ids = await _assets(release_id)
+    if changes:
+        for tid in ids:
+            await store.edit_track(tid, changes)
+        await _refresh()
+    linked = await _col("music_recording_assets").find_one({"_id": {"$in": ids}})
+    return {"id": linked["group_id"] if linked and linked["group_id"] else release_id}
+
+
+class Name(BaseModel):
+    name: str
+
+
+@router.put("/api/artists/{artist_id}/name")
+async def rename(artist_id: str, body: Name, _=Depends(require_auth)):
+    found = await _doc("music_artists", artist_id, "Artist")
+    name = body.name.strip()[:200]
+    if not normalize(name):
+        raise HTTPException(400, "Enter a name")
+    keys = [normalize(a) for a in found["aliases"]]
+    await store.rename_artist(keys, name)
+    await _refresh()
+    new = await _col("music_artists").find_one({"search": {"$regex": re.escape(keys[0])}, "name": name})
+    return {"id": new["_id"] if new else artist_id}
+
+
+@router.post("/api/catalogue/rebuild")
+async def rebuild_catalogue(_=Depends(require_auth)):
+    try:
+        await canon.rebuild()
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+    return {"ok": True}
+
+
+#----- Covers: small copies for cards, cached by the browser -----
+
+_art_gate = asyncio.Semaphore(4)
+
+
+def _shrink(data: bytes) -> bytes:
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    image = Image.open(io.BytesIO(data))
+    image.thumbnail((320, 320))
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "JPEG", quality=82)
+    return out.getvalue()
+
+
+@router.get("/api/art/{album_id}")
+async def art(album_id: str, request: Request, size: str = "", _=Depends(require_auth)):
+    async with _art_gate:
+        found = await store.get_art(f"thumb:{album_id}") if size == "thumb" else None
+        if not found:
+            found = await store.get_art(album_id)
+            if not found:
+                raise HTTPException(404, "No cover")
+            if size == "thumb":
+                try:
+                    small = await asyncio.to_thread(_shrink, bytes(found["data"]))
+                    found = {"mime": "image/jpeg", "data": small}
+                    await store.save_art(f"thumb:{album_id}", "image/jpeg", small)
+                except Exception as e:
+                    LOGGER.warning(f"Thumbnail for {album_id} failed: {e}")
+    data = bytes(found["data"])
+    headers = {"ETag": f'"{hashlib.sha1(data).hexdigest()[:16]}"', "Cache-Control": "private, max-age=604800"}
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return Response(data, media_type=found["mime"], headers=headers)
 
 
 #----- Metadata review -----
@@ -304,14 +470,13 @@ async def metadata_state(_=Depends(require_auth)):
                           for k, i in seen.items() if i["status"] == "ambiguous"][:30]}
     return {"discovery": {"enabled": bool(cfg.get("discovery_enabled")), "provider": youtube.status(), **artists},
             "enabled": bool(cfg.get("metadata_enabled")), "contact": cfg.get("metadata_contact", ""),
-            "show_unidentified": cfg.get("show_unidentified", True), "counts": counts, "total": len(groups),
+            "catalogue": (await canon.state()).get("counts", {}), "counts": counts, "total": len(groups),
             "provider": musicbrainz.status(), "review": sorted(review, key=lambda r: r["album"].casefold())[:100]}
 
 
 class Metadata(BaseModel):
     enabled: bool | None = None
     contact: str | None = None
-    show_unidentified: bool | None = None
     discovery: bool | None = None
 
 
@@ -330,8 +495,6 @@ async def metadata_settings(body: Metadata, _=Depends(require_auth)):
         values["metadata_enabled"] = body.enabled
     if body.discovery is not None:
         values["discovery_enabled"] = body.discovery
-    if body.show_unidentified is not None:
-        values["show_unidentified"] = body.show_unidentified
     if values:
         await store.set_config(**values)
     return {"ok": True}
@@ -385,48 +548,8 @@ async def metadata_action(action: str, body: Choice, _=Depends(require_auth)):
     if not found:
         raise HTTPException(400, "MusicBrainz has no such release")
     await resolver.save(body.key, items, {"status": "resolved", **found}, contact, manual=True)
+    await _refresh()
     return {"ok": True}
-
-
-class ReleaseEdit(BaseModel):
-    title: str | None = None
-    release_type: str | None = None
-
-
-@router.patch("/api/releases/{release_id}")
-async def edit_release(release_id: str, body: ReleaseEdit, _=Depends(require_auth)):
-    release = _find((await catalog.load())["releases"], release_id, "Release")
-    changes = {}
-    if body.title and body.title.strip() and body.title.strip() != release["title"]:
-        changes["album"] = body.title.strip()[:300]
-    if body.release_type:
-        if body.release_type not in dict(catalog.SHELVES):
-            raise HTTPException(400, "Unknown release type")
-        changes["release_type"] = body.release_type
-    ids = [t["id"] for t in release["tracks"]]
-    if changes:
-        for tid in ids:
-            await store.edit_track(tid, changes)
-    #----- Title or type can move a release to a new id
-    after = (await catalog.load())["releases"]
-    new = next((r["id"] for r in after.values() if any(t["id"] in ids for t in r["tracks"])), release_id)
-    return {"id": new}
-
-
-class Name(BaseModel):
-    name: str
-
-
-@router.put("/api/artists/{artist_id}/name")
-async def rename(artist_id: str, body: Name, _=Depends(require_auth)):
-    found = _find((await catalog.load())["artists"], artist_id, "Artist")
-    name = body.name.strip()[:200]
-    if not normalize(name):
-        raise HTTPException(400, "Enter a name")
-    await store.rename_artist(list(found["keys"]), name)
-    after = (await catalog.load())["artists"]
-    new = next((a["id"] for a in after.values() if found["keys"] & a["keys"]), artist_id)
-    return {"id": new}
 
 
 #----- Covers for BitChord: it loads images without any login, so the link is signed -----

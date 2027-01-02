@@ -14,6 +14,13 @@ SEALED = ("addon_key", "signing_secret", "app_password")
 #----- Your own data: mirrored to the tracking DB so a lost storage DB can be rebuilt by rescanning
 USER_FIELDS = ("override", "hidden", "starred", "album_starred", "artist_starred", "plays", "played", "added")
 SCHEMA = 1
+#----- Bumped on every change that the catalogue is built from
+changed = time.time()
+
+
+def touch() -> None:
+    global changed
+    changed = time.time()
 
 
 def _col(name: str):
@@ -94,6 +101,7 @@ async def _locate(tid: str, strict: bool = False):
 
 async def _write(track: dict, sid) -> None:
     """Update in place, or insert where there is room. A full database hands the record on."""
+    touch()
     tried = []
     while True:
         target = sid or await db.writable(tuple(tried))
@@ -205,6 +213,7 @@ async def all_refs() -> list:
 
 
 async def delete_messages(chat_id: int, msg_ids: list) -> None:
+    touch()
     await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id, "msg_id": {"$in": msg_ids}}))
 
 
@@ -215,6 +224,7 @@ async def artist_names() -> dict:
 
 
 async def rename_artist(keys: list, name: str) -> None:
+    touch()
     for key in keys:
         await _col("music_artist_names").update_one({"key": key}, {"$set": {"key": key, "name": name}}, upsert=True)
 
@@ -226,10 +236,12 @@ async def resolutions() -> dict:
 
 
 async def save_resolution(doc: dict) -> None:
+    touch()
     await _col("music_resolutions").replace_one({"key": doc["key"]}, doc, upsert=True)
 
 
 async def clear_resolutions(key: str = "") -> None:
+    touch()
     #----- Without a key, everything you did not choose yourself is looked up again
     await _col("music_resolutions").delete_many({"key": key} if key else {"manual": {"$ne": True}})
 
@@ -241,6 +253,7 @@ async def artist_info() -> dict:
 
 
 async def save_artist_info(doc: dict) -> None:
+    touch()
     await _col("music_artist_info").replace_one({"key": doc["key"]}, doc, upsert=True)
 
 
@@ -297,4 +310,5 @@ async def pending(max_attempts: int) -> list:
 
 
 async def clear_tracks(chat_id: int) -> None:
+    touch()
     await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id}), strict=True)

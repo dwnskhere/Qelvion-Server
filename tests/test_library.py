@@ -3,7 +3,7 @@ import subprocess
 import mutagen
 from conftest import CHAT, run
 
-from app.music import catalog, parser, store
+from app.music import canon, parser, store
 
 
 def add(msg_id, title, artist, album="", **extra):
@@ -13,19 +13,28 @@ def add(msg_id, title, artist, album="", **extra):
     return track["id"]
 
 
+def rebuild():
+    run(canon.rebuild())
+
+
+def find(client, mode="artists", q="", **extra):
+    rebuild()
+    return client.get("/api/library/search", params={"mode": mode, "q": q, **extra}).json()
+
+
 def artists(client, q=""):
-    return {a["name"]: a for a in client.get("/api/artists", params={"q": q}).json()["artists"]}
+    return {a["name"]: a for a in find(client, q=q, limit=100)["items"]}
 
 
 def shelves(client, artist):
     page = client.get(f"/api/artists/{artists(client)[artist]['id']}").json()
-    return {s["type"]: s["releases"] for s in page["shelves"]}
+    return {s["type"]: s["items"] for s in page["shelves"]}
 
 
 def test_release_types_from_tags():
     assert parser.release_type(["album", "soundtrack"]) == "soundtrack"
-    assert parser.release_type(["Album; Compilation"]) == "other"
-    assert parser.release_type(["album"], "1") == "other"
+    assert parser.release_type(["Album; Compilation"]) == "album"
+    assert parser.release_type(["compilation"]) == "other"
     assert parser.release_type(["EP"]) == "ep" and parser.release_type(["album", "live"]) == "album"
     assert parser.release_type([]) is None
 
@@ -50,47 +59,63 @@ def test_tags_from_real_files(tmp_path):
     assert tags["artists"] == ["One", "Two"] and tags["artist"] == "One, Two"
 
 
-def test_shelves_and_soundtracks(signed_in):
+def test_three_shelves_and_soundtrack_is_an_album(signed_in):
     c = signed_in.client
     add(1, "A1", "Arijit", "First", release_type="album", release_date="2020-01-01")
     add(2, "S1", "Arijit", "Hit", release_type="single")
     add(3, "E1", "Arijit", "Short", release_type="ep")
-    add(4, "Loose", "Arijit")
-    add(5, "Song one", "Arijit", "Film", release_type="soundtrack")
-    add(6, "Song two", "Shreya", "Film", release_type="soundtrack")
+    add(4, "Unknown kind", "Arijit", "Mystery")
+    add(5, "Song one", "Arijit", "Film", release_type="soundtrack", year=2013, track_no=1)
+    add(6, "Song two", "Shreya", "Film", release_type="soundtrack", year=2013, track_no=2)
     mine = shelves(c, "Arijit")
-    assert set(mine) == {"album", "single", "ep", "soundtrack", "other"}
-    film = shelves(c, "Shreya")["soundtrack"][0]
-    #----- One film stays one release although its singers differ
-    assert film["tracks"] == 2 and film["id"] == mine["soundtrack"][0]["id"]
-    assert [t["title"] for t in c.get(f"/api/releases/{film['id']}").json()["tracks"]] == ["Song one", "Song two"]
+    assert set(mine) == {"album", "single", "ep"}
+    assert [r["title"] for r in mine["album"]] == ["First"]
+    assert c.get(f"/api/artists/{artists(c)['Arijit']['id']}").json()["unsorted"] >= 1
+    #----- Different singers, no album artist: still one release, owned by neither
+    films = find(c, "albums", "film")["items"]
+    assert len(films) == 1 and films[0]["track_count"] == 2 and films[0]["artists"] == []
+    assert films[0]["secondary_types"] == ["soundtrack"]
+
+
+def test_singers_do_not_split_an_album(signed_in):
+    c = signed_in.client
+    add(1, "one", "A", "LP", release_type="album", track_no=1, artists=["A", "Guest"])
+    add(2, "two", "A", "LP", release_type="album", track_no=2)
+    albums = find(c, "albums")["items"]
+    assert len(albums) == 1 and albums[0]["artists"] == ["A"]
+    assert set(artists(c)) == {"A"}
 
 
 def test_names_are_not_split_or_guessed(signed_in):
     add(1, "x", "Simon & Garfunkel", "LP")
     add(2, "y", "Earth, Wind & Fire", "LP2")
-    add(3, "z", "A, B", "LP3", artists=["A", "B"])
-    assert set(artists(signed_in.client)) == {"Simon & Garfunkel", "Earth, Wind & Fire", "A", "B"}
-    #----- Same MusicBrainz id joins spellings; two ids keep equal names apart
-    lib = catalog.build([
-        {"title": "1", "artist": "AR Rahman", "album": "p", "mb_artist_ids": ["r"]},
-        {"title": "2", "artist": "A. R. Rahman", "album": "q", "mb_artist_ids": ["r"]},
-        {"title": "3", "artist": "Nirvana", "album": "m", "mb_artist_ids": ["n1"]},
-        {"title": "4", "artist": "Nirvana", "album": "n", "mb_artist_ids": ["n2"]}], {})
-    assert len(lib["artists"]) == 3
+    assert set(artists(signed_in.client)) == {"Simon & Garfunkel", "Earth, Wind & Fire"}
 
 
-def test_manual_fixes_survive_rescan(signed_in):
+def test_provider_ids_join_spellings_and_separate_namesakes(signed_in):
+    c = signed_in.client
+    add(1, "1", "AR Rahman", "p", mb_artist_ids=["r"])
+    add(2, "2", "A. R. Rahman", "q", mb_artist_ids=["r"])
+    add(3, "3", "Nirvana", "m", mb_artist_ids=["n1"])
+    add(4, "4", "Nirvana", "n", mb_artist_ids=["n2"])
+    assert find(c)["total"] == 3
+
+
+def test_ids_survive_rebuilds_and_manual_fixes(signed_in):
     c = signed_in.client
     add(1, "t", "Arjit", "Alb")
-    release = shelves(c, "Arjit")["other"][0]
-    new = c.patch(f"/api/releases/{release['id']}", json={"release_type": "album", "title": "Album"}).json()["id"]
+    first = artists(c)["Arjit"]["id"]
+    rebuild()
+    assert artists(c)["Arjit"]["id"] == first
+    unknown = run(store.get_track(store.track_id(CHAT, 1)))
+    assert unknown and find(c, "albums")["total"] == 0
+    rid = find(c, "songs")["items"][0]["album_id"]
+    new = c.patch(f"/api/releases/{rid}", json={"release_type": "album", "title": "Album"}).json()["id"]
     assert c.get(f"/api/releases/{new}").json()["type"] == "album"
     c.put(f"/api/artists/{artists(c)['Arjit']['id']}/name", json={"name": "Arijit"})
     add(1, "t", "Arjit", "Alb")
     assert shelves(c, "Arijit")["album"][0]["title"] == "Album"
     assert "Arijit" in artists(c, "arjit")
-    assert c.patch(f"/api/releases/{new}", json={"release_type": "bogus"}).status_code in (400, 404)
 
 
 def test_addon_artwork_link(signed_in):

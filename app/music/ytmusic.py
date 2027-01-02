@@ -15,7 +15,7 @@ from app.logger import LOGGER
 
 INTERVAL = 2.0
 TTL, MISSING_TTL = 14 * 86400, 86400
-SCHEMA = 1
+SCHEMA = 2
 
 
 class Unavailable(RuntimeError):
@@ -30,8 +30,8 @@ def _thumbnail(data: dict) -> str:
     return url if url.startswith("https://") else ""
 
 
-def _names(entries) -> list:
-    return [a["name"] for a in entries or [] if a.get("name")]
+def _credits(entries) -> list:
+    return [{"id": a.get("id") or "", "name": a["name"]} for a in entries or [] if a.get("name")]
 
 
 def _kind(value) -> str:
@@ -57,6 +57,15 @@ class YouTubeMusic:
         session = requests.Session()
         session.request = functools.partial(session.request, timeout=20)
         return YTMusic(requests_session=session)
+
+    async def load(self) -> None:
+        saved = await db.tracking["music_provider_state"].find_one({"_id": "youtube"}) or {}
+        self.open_until, self.failures = saved.get("open_until", 0.0), saved.get("failures", 0)
+
+    async def save(self) -> None:
+        await db.tracking["music_provider_state"].replace_one(
+            {"_id": "youtube"}, {"_id": "youtube", "open_until": self.open_until, "failures": self.failures},
+            upsert=True)
 
     def status(self) -> dict:
         return {"last_ok": self.last_ok, "last_error": self.last_error,
@@ -130,10 +139,10 @@ class YouTubeMusic:
             album = await self._call("get_album", release_id)
             tracks = [{"disc": 1, "no": t.get("trackNumber") or number, "title": t.get("title", ""),
                        "duration": t.get("duration_seconds"), "recording": None,
-                       "artists": [{"id": "", "name": n} for n in _names(t.get("artists"))]}
+                       "artists": _credits(t.get("artists"))}
                       for number, t in enumerate(album.get("tracks") or [], 1)]
             return {"id": release_id, "title": album.get("title", ""), "type": _kind(album.get("type")),
-                    "year": str(album.get("year") or ""), "artists": _names(album.get("artists")),
+                    "year": str(album.get("year") or ""), "artists": _credits(album.get("artists")),
                     "image": _thumbnail(album), "tracks": tracks}
 
         return await self._cached(f"release:{release_id}", fetch)

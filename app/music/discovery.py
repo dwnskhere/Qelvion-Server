@@ -10,6 +10,7 @@ from app.music.text import normalize
 from app.music.ytmusic import Unavailable, youtube
 
 MAX_RELEASE_PAGES = 40
+MAX_VALIDATE = 15
 SKIP = {"", "various artists", "unknown artist", "unknown"}
 SUFFIX = re.compile(r"\s*[\(\[](from|feat\.?|ft\.?|original motion picture soundtrack)\b[^\)\]]*[\)\]]", re.I)
 
@@ -59,12 +60,13 @@ def _matches(items: list, release: dict) -> dict:
 
 
 def _result(items: list, release: dict, matches: dict, score: float) -> dict:
+    #----- IDs here are YouTube Music IDs; "source" keeps them apart from MusicBrainz ones
     local = next((t.get("release_type") for t in items if t.get("release_type")), None)
     soundtrack = local == "soundtrack" or "motion picture soundtrack" in release["title"].lower()
     return {"status": "resolved", "source": "ytmusic", "group_id": "yt:" + release["id"], "release_id": release["id"],
             "title": clean(release["title"]), "score": round(score, 3), "candidates": [],
-            "type": "soundtrack" if soundtrack else release["type"] or "other", "date": release["year"],
-            "artists": [{"id": "", "name": n} for n in release["artists"]], "image": release["image"],
+            "type": release["type"] or "other", "secondary": ["soundtrack"] if soundtrack else [],
+            "date": release["year"], "artists": release["artists"], "image": release["image"],
             "tracklist": release["tracks"], "matches": matches}
 
 
@@ -86,7 +88,10 @@ async def match_cluster(items: list, discography: dict):
         matches = _matches(items, release)
         share = len(matches) / len(items)
         if share >= 0.8:
-            release = {**release, "artists": release["artists"] or [discography["name"]]}
+            own = {"id": discography["id"], "name": discography["name"]}
+            #----- Keep the artist's ID on the credit that carries their name
+            credits = [own if normalize(a["name"]) == normalize(own["name"]) else a for a in release["artists"]]
+            release = {**release, "artists": credits or [own]}
             #----- Prefer the release whose size is closest to what you have
             hits.append((share, -abs(len(release["tracks"]) - len(items)), release, matches))
     if not hits:
@@ -99,17 +104,34 @@ async def match_cluster(items: list, discography: dict):
     return _result(items, release, matches, share)
 
 
+async def _songs_found(discography: dict, local_albums: set, local_songs: set) -> int:
+    """How many of your songs appear in this artist's track lists (release titles are only hints)."""
+    rows = discography["releases"]
+    named = [r for r in rows if normalize(clean(r["title"])) in local_albums | local_songs]
+    found: set = set()
+    for row in (named + [r for r in rows if r not in named])[:MAX_VALIDATE]:
+        release = await youtube.release(row["id"])
+        found |= {normalize(clean(t["title"])) for t in release["tracks"]} & local_songs
+        if len(found) >= min(3, len(local_songs)):
+            break
+    return len(found)
+
+
 async def identify(name: str, groups: list) -> dict:
-    """Accept an artist only when the name is exact AND their catalogue holds something you have."""
+    """Accept an artist only when the name is exact AND their track lists hold songs of yours."""
     exact = [a for a in await youtube.search_artists(name) if normalize(a["name"]) == normalize(name)]
-    local = {normalize(clean(v)) for _, items in groups for t in items for v in (t.get("album"), t["title"]) if v}
-    supported = []
+    albums = {normalize(clean(t["album"])) for _, items in groups for t in items if t.get("album")}
+    songs = {normalize(clean(t["title"])) for _, items in groups for t in items}
+    scored = []
     for candidate in exact[:3]:
         discography = await youtube.discography(candidate["id"])
-        if any(normalize(clean(r["title"])) in local for r in discography["releases"]):
-            supported.append(discography)
-    if len(supported) == 1:
-        return {"status": "matched", "discography": supported[0]}
+        hits = await _songs_found(discography, albums, songs)
+        if hits:
+            scored.append((hits, discography))
+    scored.sort(key=lambda s: -s[0])
+    #----- One candidate must clearly hold more of your songs than the others
+    if scored and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+        return {"status": "matched", "discography": scored[0][1]}
     return {"status": "ambiguous" if len(exact) > 1 else "unmatched",
             "candidates": [{"id": a["id"], "name": a["name"]} for a in exact[:5]]}
 
@@ -158,6 +180,7 @@ async def loop() -> None:
                 busy = await run_one()
         except Unavailable as e:
             LOGGER.warning(str(e))
+            await youtube.save()
             await asyncio.sleep(min(e.wait, 900))
         except Exception as e:
             LOGGER.warning(f"Discovery worker: {e}")

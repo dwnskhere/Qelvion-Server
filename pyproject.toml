@@ -1,6 +1,6 @@
 [project]
 name = "qelvion"
-version = "0.5.0"
+version = "0.6.0"
 description = "Private Telegram music server"
 license = "GPL-3.0-only"
 requires-python = ">=3.11,<3.13"
@@ -12,6 +12,7 @@ dependencies = [
     "jinja2>=3.1.6",
     "motor>=3.7.0",
     "mutagen>=1.47.0",
+    "pillow>=11",
     "pyrofork>=2.3.61",
     "python-dotenv>=1.1.0",
     "python-multipart>=0.0.20",

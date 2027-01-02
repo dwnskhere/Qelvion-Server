@@ -6,7 +6,7 @@ import pytest
 from conftest import run
 
 from app.music import providers, resolver, store
-from test_library import add, artists, shelves
+from test_library import add, shelves
 
 GROUP, RELEASE, ARTIST = (str(uuid.UUID(int=i)) for i in (1, 2, 3))
 CREDIT = [{"name": "Mithoon", "artist": {"id": ARTIST, "name": "Mithoon"}}]
@@ -68,11 +68,11 @@ def test_confident_match_fills_the_library(signed_in, monkeypatch):
     ids = album()
     before = [run(store.get_track(i)) for i in ids]
     work()
-    assert only()["status"] == "resolved" and only()["type"] == "soundtrack"
-    release_card = shelves(signed_in.client, "Mithoon")["soundtrack"][0]
+    assert only()["status"] == "resolved" and (only()["type"], only()["secondary"]) == ("album", ["soundtrack"])
+    release_card = shelves(signed_in.client, "Mithoon")["album"][0]
     assert release_card["date"] == "2013-04-03" and release_card["cover"] == "rg-" + GROUP
     page = signed_in.client.get(f"/api/releases/{release_card['id']}").json()
-    assert [(t["title"], t["available"]) for t in page["tracks"]] == [(SONGS[0], True), (SONGS[1], True), (SONGS[2], False)]
+    assert [(t["title"], t["available"]) for t in page["rows"]] == [(SONGS[0], True), (SONGS[1], True), (SONGS[2], False)]
     #----- Tracks are never rewritten, and nothing is asked twice
     assert [run(store.get_track(i)) for i in ids] == before
     calls = len(server.calls)
@@ -133,12 +133,8 @@ def test_versions_are_different_recordings():
     assert resolver.match_tracks([{"id": "a", "title": "Song", "duration": 200}], listing) == {}
 
 
-def test_settings_and_unidentified_shelf(signed_in):
+def test_settings_need_a_safe_contact(signed_in):
     c = signed_in.client
     assert c.put("/api/metadata", json={"enabled": True}).status_code == 400
     assert c.put("/api/metadata", json={"contact": "bad\r\nX: y@z"}).status_code == 400
     assert c.put("/api/metadata", json={"contact": "me@example.com", "enabled": True}).status_code == 200
-    add(1, "Loose", "Solo", "Untyped")
-    assert "other" in shelves(c, "Solo")
-    c.put("/api/metadata", json={"show_unidentified": False})
-    assert "Solo" not in artists(c)

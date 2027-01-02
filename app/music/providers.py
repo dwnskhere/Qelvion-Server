@@ -35,6 +35,16 @@ class MusicBrainz:
         self.last_error = ""
         self.transport = None
 
+    async def load(self) -> None:
+        #----- A restart must not start asking again during a pause
+        saved = await db.tracking["music_provider_state"].find_one({"_id": "musicbrainz"}) or {}
+        self.open_until, self.failures = saved.get("open_until", 0.0), saved.get("failures", 0)
+
+    async def save(self) -> None:
+        await db.tracking["music_provider_state"].replace_one(
+            {"_id": "musicbrainz"}, {"_id": "musicbrainz", "open_until": self.open_until, "failures": self.failures},
+            upsert=True)
+
     def status(self) -> dict:
         return {"last_ok": self.last_ok, "last_error": self.last_error,
                 "paused_for": max(0, int(self.open_until - time.time()))}

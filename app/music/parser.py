@@ -105,11 +105,12 @@ def release_type(values: list, compilation: str = ""):
     words = {w.strip().lower() for v in values for w in re.split(r"[;/,+]", str(v)) if w.strip()}
     if "soundtrack" in words:
         return "soundtrack"
-    if words & SECONDARY_OTHER or str(compilation).strip() == "1":
-        return "other"
+    #----- The primary type wins; "compilation" beside it does not take the album away
     for kind in ("ep", "single", "album"):
         if kind in words:
             return kind
+    if words & SECONDARY_OTHER or str(compilation).strip() == "1":
+        return "other"
     return "other" if words else None
 
 

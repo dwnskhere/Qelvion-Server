@@ -66,7 +66,7 @@ def test_one_artist_lookup_matches_everything(signed_in, yt):
     found = shelves(signed_in.client, "Arijit Singh")
     assert [len(found[k]) for k in ("album", "single", "ep")] == [1, 1, 1]
     assert found["album"][0]["tracks"] == 2
-    assert artists(signed_in.client)["Arijit Singh"]["image"] == "https://img.example/p.jpg"
+    assert artists(signed_in.client)["Arijit Singh"]["image_url"] == "https://img.example/p.jpg"
     calls = len(client.calls)
     work()
     assert len(client.calls) == calls
