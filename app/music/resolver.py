@@ -3,16 +3,14 @@
 Results are stored beside the tracks, never written into them. A match is applied only when
 the evidence is strong; anything else waits for review.
 """
-import asyncio
 import hashlib
 import re
 import time
 from difflib import SequenceMatcher
 
-from app.logger import LOGGER
-from app.music import store
-from app.music.canon import clusters
-from app.music.providers import Unavailable, musicbrainz
+from app.core.database import db
+from app.music import canon, jobs, rates, store
+from app.music.providers import musicbrainz
 from app.music.text import normalize
 
 VERSION = 2
@@ -210,7 +208,14 @@ async def save(key: str, items: list, result: dict, contact: str, manual: bool =
             cover = await musicbrainz.cover(result["group_id"], contact)
             if cover:
                 await store.save_art(art, *cover)
+    old = await store.resolution(key) or {}
+    first = items[0]
+    #----- Enough to show the review list without loading any track
+    doc["label"] = {"album": first.get("album") or "(no album tag)", "tracks": len(items),
+                    "artist": first.get("album_artist") or first.get("artist", "")}
     await store.save_resolution(doc)
+    if result["status"] == "resolved" or old.get("status") == "resolved":
+        await store.changed({t["id"] for t in items} | set(old.get("matches", {})), priority=70)
 
 
 def due(doc: dict, items: list) -> bool:
@@ -226,46 +231,41 @@ def due(doc: dict, items: list) -> bool:
     return doc["evidence"] != evidence(items)
 
 
-async def pending(tracks: list = None) -> list:
-    tracks = tracks if tracks is not None else await store.ready_tracks()
-    done = await store.resolutions()
-    return [(k, v) for k, v in clusters(tracks).items() if due(done.get(k), v)]
+async def cluster_items(key: str, limit: int = 500) -> list:
+    """The files of one release, found through the catalogue's records."""
+    rows = await db.tracking[canon.FILES].find({"cluster": key}, {"_id": 1}).limit(limit).to_list(limit)
+    found = [await store.get_track(r["_id"]) for r in rows]
+    return [t for t in found if t and t["status"] == "ready"]
 
 
-async def run_one(contact: str) -> bool:
-    """Resolve one waiting release. False when there is nothing to do."""
-    #----- Releases with the most files first: each request then covers more of the library
-    waiting = sorted(await pending(), key=lambda kv: -len(kv[1]))
-    if not waiting:
-        return False
-    key, items = waiting[0]
-    try:
-        old = (await store.resolutions()).get(key)
-        result = await resolve(items, contact)
-        if old and old.get("source") == "ytmusic" and result["status"] != "resolved":
-            await store.save_resolution({**old, "checked": True})
-        else:
-            await save(key, items, result, contact)
-    except Unavailable as e:
-        #----- The provider, not this release, is the problem: wait, then carry on
-        LOGGER.warning(str(e))
-        await musicbrainz.save()
-        await asyncio.sleep(min(e.wait, 900))
-    except Exception as e:
-        LOGGER.error(f"Metadata for {key} failed: {e}")
-        await store.save_resolution({"key": key, "evidence": evidence(items), "status": "failed", "candidates": [],
-                                     "reason": str(e)[:200], "retry_at": int(time.time()) + 86400,
-                                     "updated": int(time.time())})
-    return True
+async def handle(key: str, contact: str) -> None:
+    items = await cluster_items(key)
+    old = await store.resolution(key)
+    if not items or not due(old, items):
+        return
+    result = await resolve(items, contact)
+    if old and old.get("source") == "ytmusic" and result["status"] != "resolved":
+        await store.save_resolution({**old, "checked": True})
+    else:
+        await save(key, items, result, contact)
+
+
+async def contact() -> str:
+    cfg = await store.get_config()
+    on = cfg["enabled"] and cfg.get("metadata_enabled")
+    return cfg.get("metadata_contact", "") if on else ""
+
+
+async def run_one(address: str) -> bool:
+    return await jobs.run_one("match", lambda key, beat: handle(key, address))
 
 
 async def loop() -> None:
-    while True:
-        busy = False
-        try:
-            cfg = await store.get_config()
-            if cfg["enabled"] and cfg.get("metadata_enabled") and cfg.get("metadata_contact"):
-                busy = await run_one(cfg["metadata_contact"])
-        except Exception as e:
-            LOGGER.warning(f"Metadata worker: {e}")
-        await asyncio.sleep(0.2 if busy else 30)
+    async def job(key, beat):
+        await handle(key, await contact())
+
+    async def enabled():
+        paused = (await rates.state("musicbrainz")).get("cooldown_until", 0) > time.time()
+        return bool(await contact()) and not paused
+
+    await jobs.worker("match", job, enabled)

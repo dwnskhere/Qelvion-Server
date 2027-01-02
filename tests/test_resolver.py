@@ -1,12 +1,14 @@
 import json
+import time
 import uuid
 
 import httpx
 import pytest
 from conftest import run
 
-from app.music import providers, resolver, store
-from test_library import add, shelves
+from app.core.database import db
+from app.music import canon, providers, rates, resolver, store
+from test_library import add, rebuild, shelves
 
 GROUP, RELEASE, ARTIST = (str(uuid.UUID(int=i)) for i in (1, 2, 3))
 CREDIT = [{"name": "Mithoon", "artist": {"id": ARTIST, "name": "Mithoon"}}]
@@ -55,8 +57,10 @@ def album(artist="Mithoon", songs=SONGS[:2], **extra):
 
 
 def work():
+    rebuild()
     while run(resolver.run_one("me@example.com")):
         pass
+    rebuild()
 
 
 def only():
@@ -105,13 +109,13 @@ def test_wrong_artist_is_not_accepted(signed_in, monkeypatch):
 def test_outage_changes_nothing(signed_in, monkeypatch):
     server = Server(monkeypatch, status=503)
     album()
-
-    async def no_sleep(seconds):
-        pass
-
-    monkeypatch.setattr(resolver.asyncio, "sleep", no_sleep)
+    rebuild()
     run(resolver.run_one("me@example.com"))
     assert run(store.resolutions()) == {} and len(run(store.ready_tracks())) == 2
+    #----- The job is kept for later, and the pause is recorded for every process
+    job = run(db.tracking["music_jobs"].find_one({"kind": "match"}))
+    assert job["status"] == "queued" and job["run_after"] > time.time() + 20
+    assert run(rates.state("musicbrainz"))["cooldown_until"] > time.time()
     with pytest.raises(providers.Unavailable):
         run(providers.musicbrainz.get("release/x", "me@example.com"))
     assert len(server.calls) == 1
@@ -122,7 +126,7 @@ def test_own_edits_beat_the_match(signed_in, monkeypatch):
     ids = album()
     for i in ids:
         run(store.edit_track(i, {"album": "My title", "release_type": "album"}))
-    run(store.save_resolution({"key": list(resolver.clusters(run(store.ready_tracks())))[0], "status": "resolved",
+    run(store.save_resolution({"key": list(canon.clusters(run(store.ready_tracks())))[0], "status": "resolved",
                                "group_id": GROUP, "title": "Theirs", "type": "single", "date": "",
                                "artists": [{"id": ARTIST, "name": "Mithoon"}], "tracklist": [], "matches": {}}))
     assert shelves(signed_in.client, "Mithoon")["album"][0]["title"] == "My title"

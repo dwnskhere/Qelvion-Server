@@ -79,6 +79,7 @@ dialog .btn { justify-content: center; }
 <div class="seg lib-modes" role="tablist" aria-label="Library view"><button type="button" role="tab" data-mode="artists">Artists</button><button type="button" role="tab" data-mode="albums">Albums</button><button type="button" role="tab" data-mode="songs">Songs</button></div>
 <div class="row" style="margin:0"><span class="hint" id="lib-count"></span><button class="btn btn-ghost" id="layout" type="button"></button></div>
 </div>
+<p class="hint" id="lib-note" role="status" hidden></p>
 <div id="lib-results" aria-live="polite"></div>
 <div class="row" style="justify-content:center"><button class="btn btn-ghost" id="lib-more" type="button" hidden>Load more</button></div>
 </div>
@@ -111,7 +112,7 @@ dialog .btn { justify-content: center; }
 </section>
 <section data-page="tools" hidden>
 <div class="page-head"><div><h1 class="page-title">Tools</h1><p class="page-sub">Scan, index and maintain your library</p></div></div>
-<div class="stack"><div class="surface-card panel"><h2>Library administration</h2><div class="row"><a class="btn btn-ghost" href="#manage">Track manager</a><a class="btn btn-ghost" href="#metadata">Metadata</a><button class="btn btn-ghost" id="cat-rebuild">Rebuild catalogue</button></div></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-satellite-dish"></i> Channel Scanner</span><span id="scan-pill" class="status-pill status-idle">Idle</span></h2><p class="hint">The bot indexes older files. No user session is needed. Scans resume automatically.</p><p class="label-caps">Select channels</p><div class="chip-list" id="channel-list"></div><div class="row"><button class="btn btn-ghost" id="select-all">Select all</button><button class="btn btn-ghost" id="select-none">Clear</button></div><div class="row" style="justify-content:space-between"><b id="scan-current">No scan running</b><span class="hint"><i class="fa-regular fa-clock"></i> <span id="scan-elapsed">0s</span></span></div><div class="progress-track"><div class="progress-fill" id="scan-bar"></div></div><div class="stat-grid" style="margin-top:1rem"><div class="stat-box"><div class="v" id="sc-processed">0</div><div class="l">Processed</div></div><div class="stat-box"><div class="v" id="sc-indexed">0</div><div class="l">Indexed</div></div><div class="stat-box"><div class="v" id="sc-duplicate">0</div><div class="l">Skipped (dup)</div></div><div class="stat-box"><div class="v" id="sc-non_audio">0</div><div class="l">Non-audio</div></div><div class="stat-box"><div class="v" id="sc-errors">0</div><div class="l">Errors</div></div></div><div class="row"><button class="btn btn-primary" id="scan-start"><i class="fa-solid fa-play"></i> <span id="scan-start-label">Start Scan</span></button><button class="btn btn-warning" id="rescan"><i class="fa-solid fa-arrows-rotate"></i> Rescan (wipe and re-index)</button><button class="btn btn-danger" id="scan-cancel" disabled><i class="fa-solid fa-stop"></i> Stop</button></div><p class="hint" id="scan-error" style="color:var(--danger)"></p></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-broom"></i> Library maintenance</span></h2><div class="row"><button class="btn btn-ghost" data-tool="duplicates">Find duplicates</button><button class="btn btn-ghost" data-tool="missing">Remove missing files</button><button class="btn btn-ghost" data-tool="covers">Fetch missing covers</button></div><pre id="toolout"></pre></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-box-archive"></i> Backup</span></h2><div class="row"><a class="btn btn-ghost" href="/api/backup">Download backup</a></div><label class="hint">Restore from a backup file<input class="field" type="file" id="restore" accept="application/json"></label></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-file-lines"></i> Logs</span></h2><button class="btn btn-ghost" id="loadlogs">Refresh logs</button><pre id="logs"></pre></div></div>
+<div class="stack"><div class="surface-card panel"><h2>Library administration</h2><div class="row"><a class="btn btn-ghost" href="#manage">Track manager</a><a class="btn btn-ghost" href="#metadata">Metadata</a><button class="btn btn-ghost" id="cat-rebuild">Re-check catalogue</button></div></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-satellite-dish"></i> Channel Scanner</span><span id="scan-pill" class="status-pill status-idle">Idle</span></h2><p class="hint">The bot indexes older files. No user session is needed. Scans resume automatically.</p><p class="label-caps">Select channels</p><div class="chip-list" id="channel-list"></div><div class="row"><button class="btn btn-ghost" id="select-all">Select all</button><button class="btn btn-ghost" id="select-none">Clear</button></div><div class="row" style="justify-content:space-between"><b id="scan-current">No scan running</b><span class="hint"><i class="fa-regular fa-clock"></i> <span id="scan-elapsed">0s</span></span></div><div class="progress-track"><div class="progress-fill" id="scan-bar"></div></div><div class="stat-grid" style="margin-top:1rem"><div class="stat-box"><div class="v" id="sc-processed">0</div><div class="l">Processed</div></div><div class="stat-box"><div class="v" id="sc-indexed">0</div><div class="l">Indexed</div></div><div class="stat-box"><div class="v" id="sc-duplicate">0</div><div class="l">Skipped (dup)</div></div><div class="stat-box"><div class="v" id="sc-non_audio">0</div><div class="l">Non-audio</div></div><div class="stat-box"><div class="v" id="sc-errors">0</div><div class="l">Errors</div></div></div><div class="row"><button class="btn btn-primary" id="scan-start"><i class="fa-solid fa-play"></i> <span id="scan-start-label">Start Scan</span></button><button class="btn btn-warning" id="rescan"><i class="fa-solid fa-arrows-rotate"></i> Rescan (wipe and re-index)</button><button class="btn btn-danger" id="scan-cancel" disabled><i class="fa-solid fa-stop"></i> Stop</button></div><p class="hint" id="scan-error" style="color:var(--danger)"></p></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-broom"></i> Library maintenance</span></h2><div class="row"><button class="btn btn-ghost" data-tool="duplicates">Find duplicates</button><button class="btn btn-ghost" data-tool="missing">Remove missing files</button><button class="btn btn-ghost" data-tool="covers">Fetch missing covers</button></div><pre id="toolout"></pre></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-box-archive"></i> Backup</span></h2><div class="row"><a class="btn btn-ghost" href="/api/backup">Download backup</a></div><label class="hint">Restore from a backup file<input class="field" type="file" id="restore" accept="application/json"></label></div><div class="surface-card panel"><h2><span><i class="fa-solid fa-file-lines"></i> Logs</span></h2><button class="btn btn-ghost" id="loadlogs">Refresh logs</button><pre id="logs"></pre></div></div>
 </section>
 <section data-page="connect" hidden>
 <div class="page-head"><div><h1 class="page-title">Connect</h1><p class="page-sub">Link your players</p></div></div>
@@ -252,7 +253,7 @@ async function recent() {
   $('recent').replaceChildren(...data.tracks.slice(0, 8).map(t => { const tr = el('tr'); [t.title, t.artist, quality(t)].forEach(v => tr.append(el('td', v))); return tr; }));
 }
 const LAYOUT_KEY = 'qelvion-layout';
-const lib = {mode: 'artists', q: '', page: 0, turn: 0, items: [], more: false, total: 0, scroll: 0,
+const lib = {mode: 'artists', q: '', cursor: null, turn: 0, items: [], more: false, total: 0, scroll: 0,
              view: {artists: 'grid', albums: 'grid'}};
 try { Object.assign(lib.view, JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}')); } catch {}
 
@@ -342,7 +343,7 @@ function drawResults() {
   const host = $('lib-results');
   $('layout').hidden = lib.mode === 'songs';
   $('layout').textContent = lib.view[lib.mode] === 'list' ? 'Grid view' : 'List view';
-  $('lib-count').textContent = count(lib.total, lib.mode.slice(0, -1));
+  $('lib-count').textContent = lib.total >= 10000 && lib.q ? `10,000+ ${lib.mode}` : count(lib.total, lib.mode.slice(0, -1));
   $('lib-more').hidden = !lib.more;
   if (!lib.items.length) {
     return host.replaceChildren(lib.q ? emptyBox('No data found', `No ${lib.mode} matched “${lib.q}”. Try another song, artist or album.`)
@@ -353,11 +354,20 @@ function drawResults() {
   box.append(...lib.items.map(lib.mode === 'songs' ? songRow : card));
   host.replaceChildren(box);
 }
+async function catalogueNote() {
+  const s = await request('GET', 'admin/catalogue/status');
+  if (!s) return;
+  const busy = s.backfilling || s.waiting;
+  if (s.backfilling && !s.started) { $('lib-note').hidden = false; $('lib-note').textContent = 'Your existing tracks are not organised yet. Check that the tracking database has room, then press Tools, Re-check catalogue.'; return; }
+  $('lib-note').hidden = !busy;
+  $('lib-note').textContent = busy ? `Organising your library: ${s.files.toLocaleString()} files done, ${s.waiting.toLocaleString()} queued. Results fill in as this runs.` : '';
+}
 async function loadLibrary(append = false) {
-  const turn = ++lib.turn, page = append ? lib.page + 1 : 0, mode = lib.mode;
+  const turn = ++lib.turn, mode = lib.mode, cursor = append ? lib.cursor || '' : '';
+  if (!append) catalogueNote();
   if (!append) { $('lib-results').replaceChildren(el('div', 'Loading…', 'empty')); $('lib-more').hidden = true; }
   else $('lib-more').disabled = true;
-  const params = new URLSearchParams({q: lib.q, mode, page, limit: mode === 'songs' ? 50 : 30});
+  const params = new URLSearchParams({q: lib.q, mode, cursor, limit: mode === 'songs' ? 50 : 30});
   const data = await request('GET', 'library/search?' + params);
   //----- An older, slower answer must not replace a newer one
   if (turn !== lib.turn) return;
@@ -368,7 +378,7 @@ async function loadLibrary(append = false) {
   }
   const key = i => i.recording_id || i.id, have = new Set(append ? lib.items.map(key) : []);
   lib.items = [...(append ? lib.items : []), ...data.items.filter(i => !have.has(key(i)))];
-  lib.page = page; lib.total = data.total; lib.more = data.has_more;
+  lib.cursor = data.next_cursor; lib.total = data.total_estimate; lib.more = !!data.next_cursor;
   drawResults();
 }
 function setMode(mode) {
@@ -705,7 +715,7 @@ document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => { setMod
 $('layout').onclick = () => { lib.view[lib.mode] = lib.view[lib.mode] === 'list' ? 'grid' : 'list'; try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(lib.view)); } catch {} drawResults(); };
 $('lib-more').onclick = () => loadLibrary(true);
 $('lib-results').addEventListener('click', e => { if (e.target.closest('a')) lib.scroll = window.scrollY; });
-$('cat-rebuild').onclick = async () => { if (await request('POST', 'catalogue/rebuild')) { lib.items = []; toast('Catalogue rebuilt', 'success'); } };
+$('cat-rebuild').onclick = async () => { if (await request('POST', 'catalogue/rebuild')) { lib.items = []; toast('Queued. The catalogue updates in the background', 'success'); } };
 act('GET', 'state').then(show);
 setInterval(() => { if (location.hash === '#tools' || scanState?.status === 'running') scanPoll(); }, 2000);
 </script>

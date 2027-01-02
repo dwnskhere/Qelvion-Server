@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
 from app.core.database import db
+from app.music import canon
 from app.core.settings import settings
 from app.telegram import media, streamer
 from app.telegram.clients import tg
@@ -70,6 +71,7 @@ def env(monkeypatch):
     db.storages, db.active = {}, ""
     settings.password_hash = settings.base_url = ""
     auth._failures.clear()
+    monkeypatch.setattr(canon, "SETTLE", 0)
     monkeypatch.setattr(media, "fetch", fake_fetch)
     flood["seconds"] = 0
     streamer._messages.clear()

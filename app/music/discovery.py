@@ -1,13 +1,12 @@
 """Artist first: identify an artist once, then match all of their local releases at once."""
-import asyncio
 import hashlib
 import re
 import time
 
-from app.logger import LOGGER
-from app.music import resolver, store
+from app.core.database import db
+from app.music import canon, jobs, rates, resolver, store
 from app.music.text import normalize
-from app.music.ytmusic import Unavailable, youtube
+from app.music.ytmusic import youtube
 
 MAX_RELEASE_PAGES = 40
 MAX_VALIDATE = 15
@@ -30,23 +29,28 @@ def _open(doc: dict) -> bool:
     return not doc or (not doc.get("manual") and doc["status"] in ("unmatched", "failed"))
 
 
-async def waiting() -> dict:
-    """{artist key: (name, [(cluster key, tracks)])} still to be looked up, biggest first."""
-    done, seen = await store.resolutions(), await store.artist_info()
-    out: dict = {}
-    for key, items in resolver.clusters(await store.ready_tracks()).items():
-        if not _open(done.get(key)):
+#----- One artist job never loads more than this; a larger backlog is continued by queuing it again
+MAX_FILES = 300
+
+
+async def _groups(akey: str, tried: dict):
+    """([(cluster key, tracks)], more) for the artist's files that still have no match."""
+    rows = await db.tracking[canon.FILES].find({"akey": akey, "matched": False}, {"cluster": 1}
+                                               ).limit(5000).to_list(5000)
+    wanted: dict = {}
+    for row in rows:
+        wanted.setdefault(row["cluster"], []).append(row["_id"])
+    groups, loaded = [], 0
+    for key, ids in wanted.items():
+        if not _open(await store.resolution(key)):
             continue
-        name = primary_artist(items[0])
-        akey = normalize(name)
-        if akey in SKIP:
-            continue
-        info = seen.get(akey) or {}
-        mark = resolver.evidence(items)
-        if info.get("status") == "ambiguous" or info.get("tried", {}).get(_field(key)) == mark:
-            continue
-        out.setdefault(akey, (name, []))[1].append((key, items))
-    return dict(sorted(out.items(), key=lambda kv: -sum(len(i) for _, i in kv[1][1])))
+        if loaded >= MAX_FILES:
+            return groups, True
+        items = [t for t in [await store.get_track(i) for i in ids[:200]] if t and t["status"] == "ready"]
+        if items and tried.get(_field(key)) != resolver.evidence(items):
+            groups.append((key, items))
+            loaded += len(items)
+    return groups, False
 
 
 def _field(key: str) -> str:
@@ -136,13 +140,16 @@ async def identify(name: str, groups: list) -> dict:
             "candidates": [{"id": a["id"], "name": a["name"]} for a in exact[:5]]}
 
 
-async def run_one() -> bool:
-    """Look up one artist and match their releases. False when nothing is waiting."""
-    todo = await waiting()
-    if not todo:
+async def handle(akey: str, heartbeat=None) -> bool:
+    """Look up one artist once and match their releases. True when some are left for another turn."""
+    info = await db.tracking["music_artist_info"].find_one({"key": akey}, {"_id": 0}) or {"key": akey, "tried": {}}
+    if info.get("status") == "ambiguous":
         return False
-    akey, (name, groups) = next(iter(todo.items()))
-    info = (await store.artist_info()).get(akey) or {"key": akey, "name": name, "tried": {}}
+    groups, more = await _groups(akey, info.get("tried", {}))
+    if not groups:
+        return False
+    name = info.get("name") or primary_artist(groups[0][1][0])
+    info["name"] = name
     if info.get("artist_id"):
         found = {"status": "matched", "discography": await youtube.discography(info["artist_id"])}
     else:
@@ -152,15 +159,18 @@ async def run_one() -> bool:
         discography = found["discography"]
         info.update(artist_id=discography["id"], image=discography["image"], releases=len(discography["releases"]))
     for key, items in groups:
+        if heartbeat:
+            await heartbeat()
         if found["status"] == "matched":
             result = await match_cluster(items, found["discography"])
             if result:
                 await store.save_resolution({"key": key, "evidence": resolver.evidence(items), "manual": False,
                                              "updated": int(time.time()), **result})
+                await store.changed(result["matches"].keys() | {t["id"] for t in items}, priority=70)
         #----- Saved as we go, so a restart or an outage loses nothing
         info.setdefault("tried", {})[_field(key)] = resolver.evidence(items)
         await store.save_artist_info(info)
-    return True
+    return more and found["status"] == "matched"
 
 
 async def choose(akey: str, artist_id: str) -> None:
@@ -169,19 +179,17 @@ async def choose(akey: str, artist_id: str) -> None:
     if not info or artist_id not in [c["id"] for c in info.get("candidates", [])]:
         raise ValueError("That choice is no longer offered")
     await store.save_artist_info({**info, "artist_id": artist_id, "status": "chosen", "tried": {}})
+    await jobs.enqueue("discover", akey, priority=80)
+
+
+async def run_one() -> bool:
+    return await jobs.run_one("discover", handle)
 
 
 async def loop() -> None:
-    while True:
-        busy = False
-        try:
-            cfg = await store.get_config()
-            if cfg["enabled"] and cfg.get("discovery_enabled"):
-                busy = await run_one()
-        except Unavailable as e:
-            LOGGER.warning(str(e))
-            await youtube.save()
-            await asyncio.sleep(min(e.wait, 900))
-        except Exception as e:
-            LOGGER.warning(f"Discovery worker: {e}")
-        await asyncio.sleep(0.2 if busy else 60)
+    async def enabled():
+        cfg = await store.get_config()
+        paused = (await rates.state("youtube")).get("cooldown_until", 0) > time.time()
+        return cfg["enabled"] and bool(cfg.get("discovery_enabled")) and not paused
+
+    await jobs.worker("discover", handle, enabled)

@@ -12,6 +12,7 @@ import requests
 
 from app.core.database import db
 from app.logger import LOGGER
+from app.music import rates
 
 INTERVAL = 2.0
 TTL, MISSING_TTL = 14 * 86400, 86400
@@ -42,7 +43,6 @@ def _kind(value) -> str:
 class YouTubeMusic:
     def __init__(self):
         self._lock = asyncio.Lock()
-        self._last = 0.0
         self._client = None
         self.factory = self._build
         self.failures = 0
@@ -58,15 +58,6 @@ class YouTubeMusic:
         session.request = functools.partial(session.request, timeout=20)
         return YTMusic(requests_session=session)
 
-    async def load(self) -> None:
-        saved = await db.tracking["music_provider_state"].find_one({"_id": "youtube"}) or {}
-        self.open_until, self.failures = saved.get("open_until", 0.0), saved.get("failures", 0)
-
-    async def save(self) -> None:
-        await db.tracking["music_provider_state"].replace_one(
-            {"_id": "youtube"}, {"_id": "youtube", "open_until": self.open_until, "failures": self.failures},
-            upsert=True)
-
     def status(self) -> dict:
         return {"last_ok": self.last_ok, "last_error": self.last_error,
                 "paused_for": max(0, int(self.open_until - time.time()))}
@@ -74,8 +65,11 @@ class YouTubeMusic:
     async def _call(self, method: str, *args, **kwargs):
         if self.open_until > time.time():
             raise Unavailable("YouTube Music is paused after errors", int(self.open_until - time.time()) + 1)
+        paused = (await rates.state("youtube")).get("cooldown_until", 0) - time.time()
+        if paused > 0:
+            raise Unavailable("YouTube Music is paused after errors", int(paused) + 1)
         async with self._lock:
-            await asyncio.sleep(max(0, self._last + INTERVAL - time.time()))
+            await rates.reserve("youtube", INTERVAL)
             try:
                 if not self._client:
                     self._client = await asyncio.to_thread(self.factory)
@@ -86,9 +80,8 @@ class YouTubeMusic:
                 self.last_error = f"{type(e).__name__}: {str(e)[:120]}"
                 wait = min(60 * 2 ** (self.failures - 1), 3600) + random.randint(0, 15)
                 self.open_until = time.time() + wait
+                await rates.cooldown("youtube", self.open_until)
                 raise Unavailable(f"YouTube Music: {self.last_error}", wait)
-            finally:
-                self._last = time.time()
         self.failures, self.last_ok = 0, int(time.time())
         return result
 

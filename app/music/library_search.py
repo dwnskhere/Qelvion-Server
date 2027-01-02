@@ -1,26 +1,67 @@
-"""One search over the stored catalogue. The mode picks what is listed, not what is searched.
+"""Search and browse the catalogue with indexed, bounded queries and signed cursors.
 
-Nothing here calls a metadata provider or reads the raw Telegram records.
+Words are matched from their start ("rahm" finds "Rahman") so that the index can be used.
+A name that begins with what you typed is listed first. No provider or raw track is touched.
 """
+import base64
+import hashlib
+import hmac
+import json
 import re
 
+from app import config
 from app.core.database import db
+from app.music import canon
 from app.music.text import normalize, query_tokens
 
-SOURCES = {"artists": ("music_artists", {}),
-           "albums": ("music_release_groups", {"type": "album"}),
-           "songs": ("music_recordings", {"asset_ids.0": {"$exists": True}})}
+#----- How many related songs may lead to an artist or album
+RELATED = 300
+SOURCES = {"artists": (canon.ARTISTS, {}), "albums": (canon.GROUPS, {"type": "album"}),
+           "songs": (canon.RECORDINGS, {})}
 
 
-def _rank(name: str, query: str, tokens: list) -> int:
-    """Exact name, then prefix, then in the name, then found through something related."""
-    if not tokens:
-        return 0
-    if name == query:
-        return 0
-    if name.startswith(query):
-        return 1
-    return 2 if all(t in name for t in tokens) else 3
+def _sign(data: bytes) -> str:
+    return hmac.new(config.SECRET_KEY.encode(), data, hashlib.sha256).hexdigest()[:16]
+
+
+def encode(value: list) -> str:
+    data = base64.urlsafe_b64encode(json.dumps(value).encode())
+    return f"{data.decode()}.{_sign(data)}"
+
+
+def decode(cursor: str):
+    try:
+        data, signature = cursor.split(".")
+        if not hmac.compare_digest(signature, _sign(data.encode())):
+            raise ValueError
+        return json.loads(base64.urlsafe_b64decode(data))
+    except Exception:
+        raise ValueError("That page link is not valid")
+
+
+def _words(tokens: list) -> dict:
+    return {"$and": [{"terms": {"$regex": "^" + re.escape(t)}} for t in tokens]}
+
+
+async def _related(mode: str, tokens: list) -> list:
+    """IDs found through a song: its artists in Artists mode, its release in Albums mode."""
+    rows = await db.tracking[canon.RECORDINGS].find(_words(tokens), {"artist_ids": 1, "owner_ids": 1, "group_id": 1}
+                                                    ).limit(RELATED).to_list(RELATED)
+    if mode == "artists":
+        return list(dict.fromkeys(a for r in rows for a in r["artist_ids"] + r["owner_ids"]))
+    ids = [r["group_id"] for r in rows if r["group_id"]]
+    if mode == "albums":
+        #----- And every release of a matching artist
+        artists = await db.tracking[canon.ARTISTS].find(_words(tokens), {"_id": 1}).limit(20).to_list(20)
+        if artists:
+            owned = await db.tracking[canon.GROUPS].find({"owner_ids": {"$in": [a["_id"] for a in artists]}},
+                                                         {"_id": 1}).limit(RELATED).to_list(RELATED)
+            ids += [g["_id"] for g in owned]
+    return list(dict.fromkeys(ids))
+
+
+def _after(last: list) -> dict:
+    return {"$or": [{"sort": {"$gt": last[0]}}, {"sort": last[0], "_id": {"$gt": last[1]}}]}
 
 
 def _item(mode: str, d: dict) -> dict:
@@ -33,24 +74,40 @@ def _item(mode: str, d: dict) -> dict:
                 "artwork_url": art, "track_count": d["tracks"], "available_track_count": d["available"],
                 "secondary_types": d["secondary"]}
     return {"recording_id": d["_id"], "title": d["title"], "artists": d["artists"], "album_id": d["group_id"],
-            "album_title": d["album_title"], "artwork_url": art, "asset_count": len(d["asset_ids"]),
-            "playback_asset_id": d["asset_ids"][0], "format": d["format"].upper(), "codec": None,
+            "album_title": d["album_title"], "artwork_url": art, "asset_count": d["asset_count"],
+            "playback_asset_id": d["preferred_asset_id"], "format": d["format"].upper(), "codec": None,
             "bit_depth": d["bit_depth"], "sample_rate": d["sample_rate"], "duration_seconds": d["duration"]}
 
 
-async def search(query: str, mode: str, page: int, limit: int) -> dict:
-    name, mongo = SOURCES[mode]
-    normalized, tokens = normalize(query), query_tokens(query)
-    if query.strip() and not tokens:
-        #----- Only punctuation was typed: that matches nothing, not everything
-        mongo = {**mongo, "_id": None}
-    if tokens:
-        mongo = {**mongo, "$and": [{"search": {"$regex": re.escape(t)}} for t in tokens]}
+async def search(query: str, mode: str, cursor: str, limit: int) -> dict:
+    name, base = SOURCES[mode]
     col = db.tracking[name]
-    #----- Rank on names only, then load just the page
-    found = await col.find(mongo, {"sort": 1}).to_list(None)
-    found.sort(key=lambda d: (_rank(d.get("sort", ""), normalized, tokens), d.get("sort", ""), d["_id"]))
-    ids = [d["_id"] for d in found[page * limit:(page + 1) * limit]]
-    docs = {d["_id"]: d for d in await col.find({"_id": {"$in": ids}}, {"search": 0}).to_list(None)}
-    return {"mode": mode, "query": query.strip(), "page": page, "limit": limit, "total": len(found),
-            "has_more": (page + 1) * limit < len(found), "items": [_item(mode, docs[i]) for i in ids if i in docs]}
+    normalized, tokens = normalize(query), query_tokens(query)
+    phase, last = decode(cursor) if cursor else (0, None)
+    if query.strip() and not tokens:
+        return {"mode": mode, "query": query.strip(), "items": [], "next_cursor": None, "total_estimate": 0}
+    if not tokens:
+        phases, total = [base], await col.count_documents(base) if base else await col.estimated_document_count()
+    else:
+        match = _words(tokens)
+        if mode != "songs":
+            match = {"$or": [match, {"_id": {"$in": await _related(mode, tokens)}}]}
+        prefix = {"sort": {"$regex": "^" + re.escape(normalized)}}
+        #----- First the names that start with the query, then everything else that matches
+        phases = [{"$and": [base, match, prefix]}, {"$and": [base, match, {"sort": {"$not": re.compile(prefix["sort"]["$regex"])}}]}]
+        total = await col.count_documents({"$and": [base, match]}, limit=10_000)
+    rows = []
+    while phase < len(phases) and len(rows) <= limit:
+        where = phases[phase] if not last else {"$and": [phases[phase], _after(last)]}
+        want = limit + 1 - len(rows)
+        found = await col.find(where, {"terms": 0}).sort([("sort", 1), ("_id", 1)]).limit(want).to_list(want)
+        rows += [(phase, d) for d in found]
+        if len(found) < want:
+            phase, last = phase + 1, None
+        else:
+            break
+    more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = encode([rows[-1][0], [rows[-1][1]["sort"], rows[-1][1]["_id"]]]) if more else None
+    return {"mode": mode, "query": query.strip(), "items": [_item(mode, d) for _, d in rows],
+            "next_cursor": next_cursor, "total_estimate": total}

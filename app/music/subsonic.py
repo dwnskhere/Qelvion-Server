@@ -17,6 +17,7 @@ from app.web.auth import client_ip, failed, too_many
 
 router = APIRouter(prefix="/rest", tags=["music-subsonic"])
 VERSION = "1.16.1"
+SUBSONIC_LIMIT = 30_000
 MIME = {"flac": "audio/flac", "mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg", "opus": "audio/ogg"}
 
 
@@ -221,6 +222,8 @@ async def _require_playlist(pid):
 
 
 async def _star(params, value) -> None:
+    if await store.count("ready") > SUBSONIC_LIMIT:
+        raise SubError(0, "Starring is not available for a library this large")
     tracks = await store.ready_tracks()
     wanted = {"starred": params.getlist("id"), "album_starred": params.getlist("albumId"),
               "artist_starred": params.getlist("artistId")}
@@ -273,7 +276,7 @@ async def _handle(method: str, params: Params, request: Request):
         track = await store.get_track(wanted)
         art = await store.get_art(track["album_id"] if track else wanted)
         if not art and wanted.startswith("ar-"):
-            for t in await store.ready_tracks():
+            for t in (await store.ready_tracks() if await store.count("ready") <= SUBSONIC_LIMIT else []):
                 if t["artist_id"] == wanted and (art := await store.get_art(t["album_id"])):
                     break
         if not art:
@@ -307,6 +310,9 @@ async def _handle(method: str, params: Params, request: Request):
         lines = [{"value": line} for line in text.splitlines()]
         return {"lyricsList": {"structuredLyrics": [{"lang": "und", "synced": False, "line": lines}] if lines else []}}
 
+    #----- This API builds its lists from the whole library in memory
+    if await store.count("ready") > SUBSONIC_LIMIT:
+        raise SubError(0, f"The Subsonic API supports up to {SUBSONIC_LIMIT} tracks; use the BitChord addon")
     tracks = await store.ready_tracks()
     by_id = {t["id"]: t for t in tracks}
 

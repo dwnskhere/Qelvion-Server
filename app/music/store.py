@@ -4,7 +4,8 @@ import secrets
 import time
 
 from app.core import crypto
-from app.core.database import QUOTA_WORDS, db
+from app.core.database import QUOTA_WORDS, StorageOffline, db
+from app.music import jobs
 from app.music.text import normalize, query_tokens
 
 EDITABLE = ("title", "artist", "album", "album_artist", "genre", "year", "track_no", "disc_no", "duration", "release_type")
@@ -14,15 +15,6 @@ SEALED = ("addon_key", "signing_secret", "app_password")
 #----- Your own data: mirrored to the tracking DB so a lost storage DB can be rebuilt by rescanning
 USER_FIELDS = ("override", "hidden", "starred", "album_starred", "artist_starred", "plays", "played", "added")
 SCHEMA = 1
-#----- Bumped on every change that the catalogue is built from
-changed = time.time()
-
-
-def touch() -> None:
-    global changed
-    changed = time.time()
-
-
 def _col(name: str):
     return db.tracking[name]
 
@@ -33,6 +25,13 @@ def _hash(*parts) -> str:
 
 async def ensure_indexes() -> None:
     await _col("music_user").create_index("id", unique=True)
+    await _col("music_asset_registry").create_index("chat_id")
+    await _col("music_resolutions").create_index("key")
+    await _col("music_resolutions").create_index("status")
+    for entry in db.storages.values():
+        if entry["online"]:
+            await entry["db"]["music_tracks"].create_index([("chat_id", 1), ("id", 1)])
+            await entry["db"]["music_tracks"].create_index([("added", -1), ("msg_id", -1)])
 
 
 #----- Config, key and app password (secrets are stored encrypted) -----
@@ -92,16 +91,36 @@ def _derive(track: dict) -> dict:
 
 
 async def _locate(tid: str, strict: bool = False):
-    """(storage id, track) or (None, None)."""
+    """(storage id, track) or (None, None). The registry normally names the one database to ask."""
+    entry = await _col("music_asset_registry").find_one({"_id": tid})
+    sid = (entry or {}).get("storage_id")
+    if sid in db.storages and db.storages[sid]["online"]:
+        doc = await db.storages[sid]["db"]["music_tracks"].find_one({"id": tid}, NO_ID)
+        if doc:
+            return sid, doc
+    elif sid in db.storages and strict:
+        raise StorageOffline(f"Storage {sid} is not reachable")
     for sid, doc in await db.fan_out(lambda d: d["music_tracks"].find_one({"id": tid}, NO_ID), strict):
         if doc:
+            await _route(doc, sid)
             return sid, doc
     return None, None
 
 
-async def _write(track: dict, sid) -> None:
+async def _route(track: dict, sid: str) -> None:
+    await _col("music_asset_registry").replace_one(
+        {"_id": track["id"]}, {"_id": track["id"], "storage_id": sid, "chat_id": track["chat_id"],
+                               "msg_id": track["msg_id"]}, upsert=True)
+
+
+async def changed(ids, priority: int = 50) -> None:
+    """The catalogue looks at these files again."""
+    for tid in ids:
+        await jobs.enqueue("asset", tid, priority=priority)
+
+
+async def _write(track: dict, sid) -> str:
     """Update in place, or insert where there is room. A full database hands the record on."""
-    touch()
     tried = []
     while True:
         target = sid or await db.writable(tuple(tried))
@@ -115,6 +134,8 @@ async def _write(track: dict, sid) -> None:
             sid = None
     for other in tried:
         await db.storages[other]["db"]["music_tracks"].delete_one({"id": track["id"]})
+    await _route(track, target)
+    return target
 
 
 async def _mirror(track: dict) -> None:
@@ -136,19 +157,22 @@ async def upsert_track(track: dict) -> None:
     track["schema_version"] = SCHEMA
     await _write(_derive(track), sid)
     await _mirror(track)
+    await changed([track["id"]])
 
 
 async def get_track(tid: str):
     return (await _locate(tid))[1]
 
 
-async def _change(tid: str, apply):
+async def _change(tid: str, apply, project: bool = True):
     sid, t = await _locate(tid)
     if not t:
         return None
     apply(t)
     await _write(_derive(t), sid)
     await _mirror(t)
+    if project:
+        await changed([tid], priority=90)
     return t
 
 
@@ -162,7 +186,7 @@ async def set_fields(tid: str, **values) -> None:
 
 
 async def add_play(tid: str) -> None:
-    await _change(tid, lambda t: t.update(plays=(t.get("plays") or 0) + 1, played=int(time.time())))
+    await _change(tid, lambda t: t.update(plays=(t.get("plays") or 0) + 1, played=int(time.time())), project=False)
 
 
 async def _find(mongo: dict) -> list:
@@ -197,24 +221,39 @@ async def search(query: str, limit: int = 30) -> list:
 
 
 async def browse(query: str = "", status: str = "", page: int = 0, size: int = 50):
-    mongo = {"status": status} if status else {"status": {"$ne": "hidden"}}
-    rows = await _find(_filter(query_tokens(query), mongo))
-    rows.sort(key=lambda t: (t.get("added") or 0, t["msg_id"]), reverse=True)
-    return rows[page * size:(page + 1) * size], len(rows)
+    mongo = _filter(query_tokens(query), {"status": status} if status else {"status": {"$ne": "hidden"}})
+    top = (page + 1) * size
+    order = [("added", -1), ("msg_id", -1)]
+    found = await db.fan_out(lambda d: d["music_tracks"].find(mongo, SLIM).sort(order).limit(top).to_list(top))
+    rows = sorted((t for _, part in found for t in part), key=lambda t: (t.get("added") or 0, t["msg_id"]), reverse=True)
+    totals = await db.fan_out(lambda d: d["music_tracks"].count_documents(mongo))
+    return rows[page * size:top], sum(n for _, n in totals)
 
 
 async def count(status: str = "") -> int:
-    return len(await _find({"status": status} if status else {"status": {"$ne": "hidden"}}))
+    mongo = {"status": status} if status else {"status": {"$ne": "hidden"}}
+    return sum(n for _, n in await db.fan_out(lambda d: d["music_tracks"].count_documents(mongo)))
 
 
-async def all_refs() -> list:
-    found = await db.fan_out(lambda d: d["music_tracks"].find({}, {"_id": 0, "id": 1, "chat_id": 1, "msg_id": 1}).to_list(None))
-    return [t for _, rows in found for t in rows]
+async def batches(mongo: dict = None, size: int = 200):
+    """Every matching track, a bounded batch at a time, database by database."""
+    for sid in list(db.storages):
+        last = ""
+        while db.storages[sid]["online"]:
+            query = {**(mongo or {}), "id": {"$gt": last}}
+            col = db.storages[sid]["db"]["music_tracks"]
+            rows = await col.find(query, SLIM).sort("id", 1).limit(size).to_list(size)
+            if not rows:
+                break
+            last = rows[-1]["id"]
+            yield sid, rows
 
 
 async def delete_messages(chat_id: int, msg_ids: list) -> None:
-    touch()
+    ids = [track_id(chat_id, m) for m in msg_ids]
     await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id, "msg_id": {"$in": msg_ids}}))
+    await _col("music_asset_registry").delete_many({"_id": {"$in": ids}})
+    await changed(ids)
 
 
 #----- Artist names corrected by hand: original (normalised) name -> shown name -----
@@ -224,24 +263,25 @@ async def artist_names() -> dict:
 
 
 async def rename_artist(keys: list, name: str) -> None:
-    touch()
     for key in keys:
         await _col("music_artist_names").update_one({"key": key}, {"$set": {"key": key, "name": name}}, upsert=True)
 
 
 #----- Metadata matches (in the tracking DB; rebuildable except the ones you chose) -----
 
+async def resolution(key: str):
+    return await _col("music_resolutions").find_one({"key": key}, NO_ID)
+
+
 async def resolutions() -> dict:
     return {d["key"]: d for d in await _col("music_resolutions").find({}, NO_ID).to_list(None)}
 
 
 async def save_resolution(doc: dict) -> None:
-    touch()
     await _col("music_resolutions").replace_one({"key": doc["key"]}, doc, upsert=True)
 
 
 async def clear_resolutions(key: str = "") -> None:
-    touch()
     #----- Without a key, everything you did not choose yourself is looked up again
     await _col("music_resolutions").delete_many({"key": key} if key else {"manual": {"$ne": True}})
 
@@ -253,7 +293,6 @@ async def artist_info() -> dict:
 
 
 async def save_artist_info(doc: dict) -> None:
-    touch()
     await _col("music_artist_info").replace_one({"key": doc["key"]}, doc, upsert=True)
 
 
@@ -266,18 +305,27 @@ async def reset_artist_info() -> None:
 
 #----- Cover art, one per album -----
 
-async def art_ids() -> set:
-    found = await db.fan_out(lambda d: d["music_art"].find({}, {"_id": 0, "id": 1}).to_list(None))
-    return {a["id"] for _, rows in found for a in rows}
+async def art_among(ids: list) -> set:
+    """Which of these covers exist, answered by the registry without touching storage."""
+    rows = await _col("music_art_registry").find({"_id": {"$in": list(ids)}}).to_list(None)
+    return {r["_id"] for r in rows}
+
 
 async def save_art(aid: str, mime: str, data: bytes) -> None:
     sid = await db.writable()
-    await db.storages[sid]["db"]["music_art"].replace_one({"id": aid}, {"id": aid, "mime": mime, "data": data}, upsert=True)
+    await db.storages[sid]["db"]["music_art"].replace_one({"id": aid}, {"id": aid, "mime": mime, "data": data},
+                                                          upsert=True)
+    await _col("music_art_registry").replace_one({"_id": aid}, {"_id": aid, "storage_id": sid}, upsert=True)
 
 
 async def get_art(aid: str):
-    for _, doc in await db.fan_out(lambda d: d["music_art"].find_one({"id": aid}, NO_ID)):
+    entry = await _col("music_art_registry").find_one({"_id": aid})
+    sid = (entry or {}).get("storage_id")
+    if sid in db.storages and db.storages[sid]["online"]:
+        return await db.storages[sid]["db"]["music_art"].find_one({"id": aid}, NO_ID)
+    for sid, doc in await db.fan_out(lambda d: d["music_art"].find_one({"id": aid}, NO_ID)):
         if doc:
+            await _col("music_art_registry").replace_one({"_id": aid}, {"_id": aid, "storage_id": sid}, upsert=True)
             return doc
     return None
 
@@ -290,6 +338,8 @@ async def drain(sid: str) -> int:
         async for doc in source[name].find({}, NO_ID):
             target = await db.writable((sid,))
             await db.storages[target]["db"][name].replace_one({"id": doc["id"]}, doc, upsert=True)
+            registry = "music_asset_registry" if name == "music_tracks" else "music_art_registry"
+            await _col(registry).update_one({"_id": doc["id"]}, {"$set": {"storage_id": target}})
             await source[name].delete_one({"id": doc["id"]})
             moved += 1
     return moved
@@ -305,10 +355,17 @@ async def save_scan_job(job: dict) -> None:
     await _col("music_scan_state").replace_one({"_id": "job"}, {"_id": "job", **job}, upsert=True)
 
 
-async def pending(max_attempts: int) -> list:
-    return await _find({"tags_pending": True, "tag_attempts": {"$lt": max_attempts}})
+async def pending(max_attempts: int, limit: int = 20) -> list:
+    mongo = {"tags_pending": True, "tag_attempts": {"$lt": max_attempts}}
+    found = await db.fan_out(lambda d: d["music_tracks"].find(mongo, SLIM).limit(limit).to_list(limit))
+    return [t for _, rows in found for t in rows][:limit]
 
 
 async def clear_tracks(chat_id: int) -> None:
-    touch()
-    await db.fan_out(lambda d: d["music_tracks"].delete_many({"chat_id": chat_id}), strict=True)
+    #----- Strict: a database that is away would keep its share of the channel
+    await db.fan_out(lambda d: d["music_tracks"].find_one({"chat_id": chat_id}), strict=True)
+    async for _, rows in batches({"chat_id": chat_id}):
+        ids = [t["id"] for t in rows]
+        await db.fan_out(lambda d: d["music_tracks"].delete_many({"id": {"$in": ids}}), strict=True)
+        await _col("music_asset_registry").delete_many({"_id": {"$in": ids}})
+        await changed(ids)

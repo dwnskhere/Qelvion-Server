@@ -11,7 +11,6 @@ from app.core.database import db, masked
 from app.core.settings import settings
 from app.logger import BUFFER, LOGGER
 from app.music import indexer, store
-from app.music.text import normalize
 from app.telegram import clients, login, streamer
 from app.telegram.clients import tg
 from app.version import VERSION
@@ -181,32 +180,30 @@ async def telegram(step: str, body: Telegram):
 @api.post("/tools/{name}")
 async def tool(name: str):
     if name == "duplicates":
-        groups: dict = {}
-        for t in await store.ready_tracks():
-            groups.setdefault((normalize(t["title"]), normalize(t["artist"]), round((t.get("duration") or 0) / 3)), []).append(t)
-        lines = [f"{g[0]['artist']} - {g[0]['title']}: {len(g)} copies ({', '.join(t['format'] for t in g)})"
-                 for g in groups.values() if len(g) > 1]
-        return {"message": f"{len(lines)} duplicate sets", "lines": lines[:200]}
+        rows = await db.tracking["cat_recordings"].find({"asset_count": {"$gt": 1}}).limit(200).to_list(200)
+        lines = [f"{', '.join(r['artists'])} - {r['title']}: {r['asset_count']} copies" for r in rows]
+        return {"message": f"{len(lines)} songs with more than one file (first 200)", "lines": lines}
     if name in ("missing", "covers"):
-        by_chat: dict = {}
-        for ref in await store.all_refs():
-            by_chat.setdefault(ref["chat_id"], []).append(ref)
         done = 0
-        for chat_id, refs in by_chat.items():
-            for i in range(0, len(refs), 200):
-                batch = {r["msg_id"]: r for r in refs[i:i + 200]}
+        async for _, rows in store.batches(size=200):
+            by_chat: dict = {}
+            for t in rows:
+                by_chat.setdefault(t["chat_id"], {})[t["msg_id"]] = t
+            for chat_id, batch in by_chat.items():
                 try:
-                    messages = await tg.bot.get_messages(chat_id, list(batch))
-                    for message in messages:
+                    have = await store.art_among([t["album_id"] for t in batch.values()]) if name == "covers" else set()
+                    if name == "covers":
+                        batch = {k: t for k, t in batch.items() if t["album_id"] not in have}
+                    if not batch:
+                        continue
+                    for message in await tg.bot.get_messages(chat_id, list(batch)):
                         #----- Only Telegram saying "empty" counts as deleted; errors never delete
                         if name == "missing" and message.empty:
                             await store.delete_messages(chat_id, [message.id])
                             done += 1
                         elif name == "covers" and not message.empty:
-                            track = await store.get_track(batch[message.id]["id"])
-                            if track and not await store.get_art(track["album_id"]):
-                                await indexer.index_message(tg.bot, message)
-                                done += 1
+                            await indexer.index_message(tg.bot, message)
+                            done += 1
                 except Exception as e:
                     raise HTTPException(400, f"Stopped after {done}: {str(e)[:150]}")
         return {"message": f"Removed {done} missing files" if name == "missing" else f"Checked covers for {done} tracks"}

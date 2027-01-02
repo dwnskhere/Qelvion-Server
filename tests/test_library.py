@@ -3,7 +3,7 @@ import subprocess
 import mutagen
 from conftest import CHAT, run
 
-from app.music import canon, parser, store
+from app.music import canon, jobs, parser, store
 
 
 def add(msg_id, title, artist, album="", **extra):
@@ -14,7 +14,11 @@ def add(msg_id, title, artist, album="", **extra):
 
 
 def rebuild():
-    run(canon.rebuild())
+    async def drain():
+        while await jobs.run_one("asset", canon.project):
+            pass
+
+    run(drain())
 
 
 def find(client, mode="artists", q="", **extra):
@@ -27,6 +31,7 @@ def artists(client, q=""):
 
 
 def shelves(client, artist):
+    rebuild()
     page = client.get(f"/api/artists/{artists(client)[artist]['id']}").json()
     return {s["type"]: s["items"] for s in page["shelves"]}
 
@@ -80,10 +85,10 @@ def test_three_shelves_and_soundtrack_is_an_album(signed_in):
 def test_singers_do_not_split_an_album(signed_in):
     c = signed_in.client
     add(1, "one", "A", "LP", release_type="album", track_no=1, artists=["A", "Guest"])
-    add(2, "two", "A", "LP", release_type="album", track_no=2)
+    add(2, "two", "A", "LP", release_type="album", track_no=2, artists=["A"])
     albums = find(c, "albums")["items"]
     assert len(albums) == 1 and albums[0]["artists"] == ["A"]
-    assert set(artists(c)) == {"A"}
+    assert set(artists(c)) == {"A", "Guest"}
 
 
 def test_names_are_not_split_or_guessed(signed_in):
@@ -98,7 +103,7 @@ def test_provider_ids_join_spellings_and_separate_namesakes(signed_in):
     add(2, "2", "A. R. Rahman", "q", mb_artist_ids=["r"])
     add(3, "3", "Nirvana", "m", mb_artist_ids=["n1"])
     add(4, "4", "Nirvana", "n", mb_artist_ids=["n2"])
-    assert find(c)["total"] == 3
+    assert find(c)["total_estimate"] == 3
 
 
 def test_ids_survive_rebuilds_and_manual_fixes(signed_in):
@@ -108,7 +113,7 @@ def test_ids_survive_rebuilds_and_manual_fixes(signed_in):
     rebuild()
     assert artists(c)["Arjit"]["id"] == first
     unknown = run(store.get_track(store.track_id(CHAT, 1)))
-    assert unknown and find(c, "albums")["total"] == 0
+    assert unknown and find(c, "albums")["total_estimate"] == 0
     rid = find(c, "songs")["items"][0]["album_id"]
     new = c.patch(f"/api/releases/{rid}", json={"release_type": "album", "title": "Album"}).json()["id"]
     assert c.get(f"/api/releases/{new}").json()["type"] == "album"
@@ -122,9 +127,10 @@ def test_addon_artwork_link(signed_in):
     c = signed_in.client
     add(1, "Tum Hi Ho", "Arijit", "Aashiqui")
     run(store.save_art(run(store.get_track(store.track_id(CHAT, 1)))["album_id"], "image/jpeg", b"JPEG"))
+    rebuild()
     key = c.post("/api/key").json()["manifest_url"].split("/a/")[1].split("/")[0]
     url = c.get(f"/a/{key}/search", params={"q": "tum hi ho"}).json()["tracks"][0]["artworkURL"]
     c.cookies.clear()
     assert c.get(url).content == b"JPEG"
     assert c.get(url + "0").status_code == 403
-    assert c.get("/api/artists").status_code == 401
+    assert c.get("/api/library/search").status_code == 401

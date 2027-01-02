@@ -3,8 +3,9 @@ import inspect
 import pytest
 from conftest import run
 
+from app.core.database import db
 from app.music import discovery, providers, resolver, store, ytmusic
-from test_library import add, artists, shelves
+from test_library import add, artists, rebuild, shelves
 from test_resolver import Server
 
 SONGS = {"MPalbum": ("Aashiqui 2", "Album", ["Tum Hi Ho", "Sunn Raha Hai"]),
@@ -52,8 +53,10 @@ def yt(signed_in, monkeypatch):
 
 
 def work():
+    rebuild()
     while run(discovery.run_one()):
         pass
+    rebuild()
 
 
 def test_one_artist_lookup_matches_everything(signed_in, yt):
@@ -94,18 +97,16 @@ def test_name_alone_is_not_enough(signed_in, yt):
 def test_musicbrainz_outage_does_not_stop_discovery(signed_in, yt, monkeypatch):
     yt()
     Server(monkeypatch, status=503)
-
-    async def no_sleep(seconds):
-        pass
-
-    monkeypatch.setattr(resolver.asyncio, "sleep", no_sleep)
     add(1, "Kesariya", "Arijit Singh", "Kesariya")
+    rebuild()
     run(resolver.run_one("me@example.com"))
     assert providers.musicbrainz.status()["paused_for"] > 0
     work()
     doc = list(run(store.resolutions()).values())[0]
     assert doc["type"] == "single"
     #----- When MusicBrainz is back and knows nothing better, the match stays
+    run(db.tracking["music_provider_state"].delete_many({}))
+    run(db.tracking["music_jobs"].update_many({"kind": "match"}, {"$set": {"run_after": 0}}))
     Server(monkeypatch, groups=[{"id": "x", "title": "Zzz"}])
     run(resolver.run_one("me@example.com"))
     doc = list(run(store.resolutions()).values())[0]
@@ -115,10 +116,11 @@ def test_musicbrainz_outage_does_not_stop_discovery(signed_in, yt, monkeypatch):
 def test_youtube_failure_changes_nothing(signed_in, yt):
     yt(fail=True)
     add(1, "Kesariya", "Arijit Singh")
-    with pytest.raises(ytmusic.Unavailable):
-        run(discovery.run_one())
+    rebuild()
+    run(discovery.run_one())
     assert run(store.resolutions()) == {} and ytmusic.youtube.status()["paused_for"] > 0
     assert run(store.artist_info()) == {}
+    assert run(db.tracking["music_jobs"].find_one({"kind": "discover"}))["status"] == "queued"
 
 
 def test_off_by_default_and_no_account(signed_in):

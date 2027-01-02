@@ -3,7 +3,6 @@ import hashlib
 import hmac
 import io
 import os
-import re
 import secrets
 import time
 
@@ -17,7 +16,7 @@ from pydantic import BaseModel
 from app.core.settings import settings
 from app.core.database import db
 from app.logger import LOGGER
-from app.music import canon, discovery, library_search, resolver, scanner, signing, store
+from app.music import canon, discovery, jobs, library_search, resolver, scanner, signing, store
 from app.music.ytmusic import youtube
 from app.music.providers import Unavailable, musicbrainz
 from app.music.text import normalize
@@ -57,18 +56,19 @@ async def _names(cfg: dict) -> dict:
 async def _state(request: Request) -> dict:
     cfg = await store.get_config()
     key, base = cfg["addon_key"], _public_base(request)
-    tracks = await store.ready_tracks()
     names = await _names(cfg)
+    counts = await canon.state()
     #----- Strings: channel ids are too long to trust to every JSON client as numbers
-    channels = [{"id": str(c), "name": names.get(str(c), str(c)), "tracks": sum(t["chat_id"] == c for t in tracks)}
+    channels = [{"id": str(c), "name": names.get(str(c), str(c)),
+                 "tracks": await _col("music_asset_registry").count_documents({"chat_id": c})}
                 for c in cfg["channels"]]
     return {
         "enabled": cfg["enabled"], "auto_index": cfg["auto_index"], "channels": channels,
         "manifest_url": f"{base}/a/{key}/manifest.json" if key else "",
         "subsonic_url": base,
         "username": settings.username, "app_password": cfg["app_password"],
-        "counts": {"tracks": len(tracks), "albums": len({t["album_id"] for t in tracks}),
-                   "artists": len({t["artist_id"] for t in tracks}), "review": await store.count("needs_review")},
+        "counts": {"tracks": await store.count("ready"), "albums": counts["releases"], "artists": counts["artists"],
+                   "review": await store.count("needs_review")},
     }
 
 
@@ -78,11 +78,13 @@ async def state(request: Request, _=Depends(require_auth)):
 
 
 @router.get("/api/library/search")
-async def library(q: str = Query("", max_length=120), mode: Literal["artists", "albums", "songs"] = "artists",
-                  page: int = Query(0, ge=0, le=100_000), limit: int = Query(30, ge=1, le=100),
+async def library(q: str = Query("", max_length=160), mode: Literal["artists", "albums", "songs"] = "artists",
+                  cursor: str = Query("", max_length=600), limit: int = Query(30, ge=1, le=100),
                   _=Depends(require_auth)):
-    await _ready()
-    return await library_search.search(q, mode, page, limit)
+    try:
+        return await library_search.search(q, mode, cursor, limit)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.get("/api/tracks/{track_id}")
@@ -122,15 +124,16 @@ async def edit(track_id: str, body: Edit, _=Depends(require_auth)):
         raise HTTPException(400, "Title cannot be empty")
     if not await store.edit_track(track_id, changes):
         raise HTTPException(404, "Track not found")
-    await _refresh()
+    await _refresh([track_id])
     return {"ok": True}
 
 
-async def _refresh() -> None:
+async def _refresh(ids) -> None:
+    """Show a change at once. The queued job repeats it harmlessly if this is interrupted."""
     try:
-        await canon.rebuild()
+        for tid in list(ids)[:200]:
+            await canon.project(tid)
     except RuntimeError as e:
-        #----- The change is saved; the catalogue catches up when storage is back
         LOGGER.warning(str(e))
 
 
@@ -144,7 +147,7 @@ async def hide(track_id: str, body: Hidden, _=Depends(require_auth)):
     if not await store.get_track(track_id):
         raise HTTPException(404, "Track not found")
     await store.set_fields(track_id, hidden=body.hidden)
-    await _refresh()
+    await _refresh([track_id])
     return {"ok": True}
 
 
@@ -254,21 +257,6 @@ def _col(name: str):
     return db.tracking[name]
 
 
-async def _ready() -> None:
-    try:
-        await canon.fresh()
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
-
-
-def _offset(cursor: str) -> int:
-    return int(cursor) if cursor.isdigit() else 0
-
-
-def _next(offset: int, limit: int, total: int):
-    return str(offset + limit) if offset + limit < total else None
-
-
 async def _doc(name: str, key: str, what: str) -> dict:
     found = await _col(name).find_one({"_id": key})
     if not found:
@@ -281,32 +269,26 @@ def _card(g: dict) -> dict:
             "cover": g["cover"], "image": g["image"], "tracks": g["tracks"], "available": g["available"]}
 
 
-@router.get("/api/artists")
-async def artists(q: str = "", cursor: str = "", limit: int = 40, sort: str = "name_asc", _=Depends(require_auth)):
-    await _ready()
-    mongo = {"$and": [{"search": {"$regex": re.escape(w)}} for w in normalize(q).split()[:8]]} if normalize(q) else {}
-    offset, limit = _offset(cursor), max(1, min(limit, 100))
-    total = await _col("music_artists").count_documents(mongo)
-    rows = await _col("music_artists").find(mongo).sort(
-        [("sort", -1 if sort == "name_desc" else 1), ("_id", 1)]).skip(offset).limit(limit).to_list(limit)
-    return {"total": total, "next_cursor": _next(offset, limit, total), "items": [
-        {"id": a["_id"], "name": a["name"], "image": a["image"], "album_count": a["albums"],
-         "single_count": a["singles"], "ep_count": a["eps"]} for a in rows]}
-
-
-async def _releases(artist_id: str, kind: str, offset: int, limit: int) -> dict:
-    mongo = {"artist_ids": artist_id, "type": kind}
-    total = await _col("music_release_groups").count_documents(mongo)
-    rows = await _col("music_release_groups").find(mongo).sort(
-        [("date", -1), ("title", 1), ("_id", 1)]).skip(offset).limit(limit).to_list(limit)
-    return {"total": total, "next_cursor": _next(offset, limit, total), "items": [_card(g) for g in rows]}
+async def _releases(artist_id: str, kind: str, cursor: str, limit: int) -> dict:
+    mongo = {"owner_ids": artist_id, "type": kind}
+    total = await _col(canon.GROUPS).count_documents(mongo)
+    if cursor:
+        try:
+            date, ident = library_search.decode(cursor)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        mongo = {"$and": [mongo, {"$or": [{"date": {"$lt": date}}, {"date": date, "_id": {"$gt": ident}}]}]}
+    rows = await _col(canon.GROUPS).find(mongo, {"terms": 0}).sort(
+        [("date", -1), ("_id", 1)]).limit(limit + 1).to_list(limit + 1)
+    more, rows = len(rows) > limit, rows[:limit]
+    after = library_search.encode([rows[-1]["date"], rows[-1]["_id"]]) if more else None
+    return {"total": total, "next_cursor": after, "items": [_card(g) for g in rows]}
 
 
 @router.get("/api/artists/{artist_id}")
 async def artist_page(artist_id: str, _=Depends(require_auth)):
-    await _ready()
-    found = await _doc("music_artists", artist_id, "Artist")
-    shelves = [{"type": kind, "title": title, **await _releases(artist_id, kind, 0, 12)}
+    found = await _doc(canon.ARTISTS, artist_id, "Artist")
+    shelves = [{"type": kind, "title": title, **await _releases(artist_id, kind, "", 12)}
                for kind, title in SHELVES.items() if found[FIELD[kind]]]
     return {"id": artist_id, "name": found["name"], "image": found["image"], "shelves": shelves,
             "unsorted": found["unsorted"]}
@@ -317,37 +299,44 @@ async def artist_releases(artist_id: str, type: str = "album", cursor: str = "",
                           _=Depends(require_auth)):
     if type not in (*SHELVES, "unknown"):
         raise HTTPException(400, "Unknown release type")
-    return await _releases(artist_id, type, _offset(cursor), max(1, min(limit, 60)))
+    return await _releases(artist_id, type, cursor, max(1, min(limit, 60)))
 
 
 @router.get("/api/library/recordings/{recording_id}")
 async def recording(recording_id: str, _=Depends(require_auth)):
-    files = await _col("music_recording_assets").find({"recording_id": recording_id}).to_list(None)
+    files = await _col(canon.FILES).find({"recording_id": recording_id}).limit(100).to_list(100)
     if not files:
         raise HTTPException(404, "Recording not found")
     return {"versions": [{"id": f["_id"], "format": f["format"], "bit_depth": f["bit_depth"],
-                          "sample_rate": f["sample_rate"]} for f in sorted(files, key=canon._quality, reverse=True)]}
+                          "sample_rate": f["sample_rate"]} for f in sorted(files, key=canon.quality, reverse=True)]}
 
 
 @router.get("/api/releases/{group_id}")
 async def release_page(group_id: str, edition: str = "", _=Depends(require_auth)):
-    await _ready()
-    group = await _doc("music_release_groups", group_id, "Release")
-    editions = {e["_id"]: e for e in await _col("music_releases").find({"group_id": group_id}).to_list(None)}
-    chosen = editions.get(edition) or editions.get(group["default_edition"]) or next(iter(editions.values()))
-    wanted = [r["recording_id"] for r in chosen["tracks"] if r["recording_id"]]
-    files: dict = {}
-    for f in await _col("music_recording_assets").find({"recording_id": {"$in": wanted}}).to_list(None):
-        files.setdefault(f["recording_id"], []).append(
-            {k: f.get(k) for k in ("format", "bit_depth", "sample_rate")})
-    owners = await _col("music_artists").find({"_id": {"$in": group["artist_ids"]}}).to_list(None)
-    return {**_card(group), "edition": chosen["_id"],
-            "editions": [{"id": e["_id"], "title": e["title"], "date": e["date"], "tracks": len(e["tracks"])}
-                         for e in editions.values()],
+    group = await _doc(canon.GROUPS, group_id, "Release")
+    editions = await _col(canon.EDITIONS).find({"group_id": group_id}).to_list(50)
+    chosen = next((e for e in editions if e["edition"] == edition), editions[0] if editions else None)
+    files = await _col(canon.FILES).find({"group_id": group_id}).limit(3000).to_list(3000)
+    rows: dict = {}
+    if chosen:
+        for r in chosen["tracklist"]:
+            rows[(r["disc"], r["no"], "")] = {"disc_no": r["disc"], "track_no": r["no"], "title": r["title"],
+                                             "artist": ", ".join(a["name"] for a in r["artists"]),
+                                             "duration": r["duration"], "versions": []}
+    for f in sorted(files, key=canon.quality, reverse=True):
+        key = (f["disc"], f["no"], "")
+        if not chosen or key not in rows:
+            key = (f["disc"], f["no"], normalize(f["title"]))
+        row = rows.setdefault(key, {"disc_no": f["disc"], "track_no": f["no"], "title": f["title"],
+                                    "artist": f["credits"], "duration": f["duration"], "versions": []})
+        row["versions"].append({k: f.get(k) for k in ("format", "bit_depth", "sample_rate")})
+    ordered = sorted(rows.values(), key=lambda r: (r["disc_no"] or 1, r["track_no"] or 10_000, r["title"].casefold()))
+    owners = await _col(canon.ARTISTS).find({"_id": {"$in": group["owner_ids"]}}).to_list(None)
+    return {**_card(group), "edition": chosen["edition"] if chosen else "",
+            "editions": [{"id": e["edition"], "title": e["title"], "date": e["date"], "tracks": len(e["tracklist"])}
+                         for e in editions],
             "artists": [{"id": a["_id"], "name": a["name"]} for a in owners],
-            "rows": [{"disc_no": r["disc"], "track_no": r["no"], "title": r["title"], "artist": r["credits"],
-                      "duration": r["duration"], "available": bool(files.get(r["recording_id"])),
-                      "versions": files.get(r["recording_id"], [])} for r in chosen["tracks"]]}
+            "rows": [{**r, "available": bool(r["versions"])} for r in ordered]}
 
 
 class ReleaseEdit(BaseModel):
@@ -355,13 +344,9 @@ class ReleaseEdit(BaseModel):
     release_type: str | None = None
 
 
-async def _assets(group_id: str) -> list:
-    return [a["_id"] for a in await _col("music_recording_assets").find({"group_id": group_id}).to_list(None)]
-
-
 @router.patch("/api/releases/{release_id}")
 async def edit_release(release_id: str, body: ReleaseEdit, _=Depends(require_auth)):
-    group = await _doc("music_release_groups", release_id, "Release")
+    group = await _doc(canon.GROUPS, release_id, "Release")
     changes = {}
     if body.title and body.title.strip() and body.title.strip() != group["title"]:
         changes["album"] = body.title.strip()[:300]
@@ -369,12 +354,13 @@ async def edit_release(release_id: str, body: ReleaseEdit, _=Depends(require_aut
         if body.release_type not in (*SHELVES, "other"):
             raise HTTPException(400, "Unknown release type")
         changes["release_type"] = body.release_type
-    ids = await _assets(release_id)
+    rows = await _col(canon.FILES).find({"group_id": release_id}, {"_id": 1}).limit(500).to_list(500)
+    ids = [r["_id"] for r in rows]
     if changes:
         for tid in ids:
             await store.edit_track(tid, changes)
-        await _refresh()
-    linked = await _col("music_recording_assets").find_one({"_id": {"$in": ids}})
+        await _refresh(ids)
+    linked = await _col(canon.FILES).find_one({"_id": {"$in": ids}})
     return {"id": linked["group_id"] if linked and linked["group_id"] else release_id}
 
 
@@ -384,23 +370,40 @@ class Name(BaseModel):
 
 @router.put("/api/artists/{artist_id}/name")
 async def rename(artist_id: str, body: Name, _=Depends(require_auth)):
-    found = await _doc("music_artists", artist_id, "Artist")
+    found = await _doc(canon.ARTISTS, artist_id, "Artist")
     name = body.name.strip()[:200]
     if not normalize(name):
         raise HTTPException(400, "Enter a name")
-    keys = [normalize(a) for a in found["aliases"]]
-    await store.rename_artist(keys, name)
-    await _refresh()
-    new = await _col("music_artists").find_one({"search": {"$regex": re.escape(keys[0])}, "name": name})
+    await store.rename_artist(list(dict.fromkeys(normalize(a) for a in found["aliases"])), name)
+    done, last = [], ""
+    while True:
+        #----- Every file of the artist is queued; the first ones are applied before answering
+        rows = await _col(canon.FILES).find(
+            {"$and": [{"$or": [{"artist_ids": artist_id}, {"owner_ids": artist_id}]}, {"_id": {"$gt": last}}]},
+            {"_id": 1}).sort("_id", 1).limit(500).to_list(500)
+        if not rows:
+            break
+        last = rows[-1]["_id"]
+        await store.changed([r["_id"] for r in rows], priority=80)
+        done = done or [r["_id"] for r in rows]
+    await _refresh(done)
+    record = await _col(canon.FILES).find_one({"_id": {"$in": done}})
+    ids = (record["owner_ids"] + record["artist_ids"]) if record else []
+    new = await _col(canon.ARTISTS).find_one({"_id": {"$in": ids}, "name": name})
     return {"id": new["_id"] if new else artist_id}
+
+
+#----- Catalogue administration -----
+
+@router.get("/api/admin/catalogue/status")
+async def catalogue_status(_=Depends(require_auth)):
+    return {**await canon.state(), "jobs": await jobs.summary()}
 
 
 @router.post("/api/catalogue/rebuild")
 async def rebuild_catalogue(_=Depends(require_auth)):
-    try:
-        await canon.rebuild()
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
+    await jobs.retry_failed()
+    await canon.start_backfill(restart=True)
     return {"ok": True}
 
 
@@ -446,32 +449,29 @@ async def art(album_id: str, request: Request, size: str = "", _=Depends(require
 
 @router.get("/api/metadata")
 async def metadata_state(_=Depends(require_auth)):
-    cfg, tracks, done = await store.get_config(), await store.ready_tracks(), await store.resolutions()
-    groups = resolver.clusters(tracks)
-    review, counts = [], {"resolved": 0, "needs_review": 0, "unmatched": 0, "failed": 0, "waiting": 0}
-    for key, items in groups.items():
-        doc = done.get(key)
-        state = "waiting" if resolver.due(doc, items) else doc["status"]
-        counts[state] += 1
-        unsupported = state == "resolved" and doc["type"] == "other"
-        if state in ("needs_review", "unmatched", "failed") or unsupported:
-            review.append({"key": key, "album": items[0].get("album") or "(no album tag)",
-                           "artist": items[0].get("album_artist") or items[0].get("artist"), "tracks": len(items),
-                           "status": state, "reason": "Unsupported release type" if unsupported else doc.get("reason", ""),
-                           "candidates": [{k: c[k] for k in ("group_id", "title", "type", "date", "score")} |
-                                          {"artist": ", ".join(a["name"] for a in c["artists"])}
-                                          for c in doc.get("candidates", [])]})
-    seen = await store.artist_info()
-    artists = {"identified": sum(bool(i.get("artist_id")) for i in seen.values()),
-               "not_found": sum(i["status"] == "unmatched" for i in seen.values()),
-               "waiting": len(await discovery.waiting()),
-               "matched": sum(d.get("source") == "ytmusic" for d in done.values()),
-               "choose": [{"key": k, "name": i["name"], "candidates": i["candidates"]}
-                          for k, i in seen.items() if i["status"] == "ambiguous"][:30]}
+    cfg, res = await store.get_config(), _col("music_resolutions")
+    counts = {s: await res.count_documents({"status": s}) for s in ("resolved", "needs_review", "unmatched", "failed")}
+    queued = await jobs.summary()
+    counts["waiting"] = queued["match"]["queued"] + queued["match"]["running"]
+    counts["failed"] += queued["match"]["failed"]
+    rows = await res.find({"$or": [{"status": {"$in": ["needs_review", "failed"]}},
+                                   {"status": "unmatched", "manual": {"$ne": True}}]}, {"_id": 0, "tracklist": 0}
+                          ).limit(50).to_list(50)
+    review = [{"key": d["key"], **d.get("label", {"album": d["key"], "artist": "", "tracks": 0}), "status": d["status"],
+               "reason": d.get("reason", ""),
+               "candidates": [{k: c[k] for k in ("group_id", "title", "type", "date", "score")} |
+                              {"artist": ", ".join(a["name"] for a in c["artists"])} for c in d.get("candidates", [])]}
+              for d in rows]
+    info = _col("music_artist_info")
+    choose = await info.find({"status": "ambiguous"}).limit(30).to_list(30)
+    artists = {"identified": await info.count_documents({"artist_id": {"$gt": ""}}),
+               "not_found": await info.count_documents({"status": "unmatched"}),
+               "waiting": queued["discover"]["queued"] + queued["discover"]["running"],
+               "matched": await res.count_documents({"source": "ytmusic"}),
+               "choose": [{"key": i["key"], "name": i["name"], "candidates": i["candidates"]} for i in choose]}
     return {"discovery": {"enabled": bool(cfg.get("discovery_enabled")), "provider": youtube.status(), **artists},
             "enabled": bool(cfg.get("metadata_enabled")), "contact": cfg.get("metadata_contact", ""),
-            "catalogue": (await canon.state()).get("counts", {}), "counts": counts, "total": len(groups),
-            "provider": musicbrainz.status(), "review": sorted(review, key=lambda r: r["album"].casefold())[:100]}
+            "catalogue": await canon.state(), "counts": counts, "provider": musicbrainz.status(), "review": review}
 
 
 class Metadata(BaseModel):
@@ -517,12 +517,16 @@ async def metadata_action(action: str, body: Choice, _=Depends(require_auth)):
     if action == "retry-all":
         await store.clear_resolutions()
         await store.reset_artist_info()
+        await jobs.retry_failed()
+        await canon.start_backfill(restart=True)
         return {"ok": True}
-    items = resolver.clusters(await store.ready_tracks()).get(body.key)
+    items = await resolver.cluster_items(body.key)
     if not items:
         raise HTTPException(404, "That release is no longer in the library")
     if action == "retry":
         await store.clear_resolutions(body.key)
+        await jobs.enqueue("match", body.key, priority=90)
+        await store.changed([t["id"] for t in items])
         return {"ok": True}
     if action == "reject":
         await resolver.save(body.key, items, {"status": "unmatched", "reason": "Kept as tagged", "candidates": []},
@@ -548,7 +552,7 @@ async def metadata_action(action: str, body: Choice, _=Depends(require_auth)):
     if not found:
         raise HTTPException(400, "MusicBrainz has no such release")
     await resolver.save(body.key, items, {"status": "resolved", **found}, contact, manual=True)
-    await _refresh()
+    await _refresh([t["id"] for t in items])
     return {"ok": True}
 
 
@@ -587,9 +591,19 @@ async def manifest(cfg: dict = Depends(addon_access)):
     }
 
 
+async def _addon_tracks(q: str, limit: int = 30) -> list:
+    hits = (await library_search.search(q, "songs", "", limit))["items"] if q.strip() else []
+    if hits:
+        tracks = [await store.get_track(h["playback_asset_id"]) for h in hits]
+        return [t for t in tracks if t and t["status"] == "ready"]
+    #----- While the catalogue is still being filled, fall back to searching the tracks
+    return await store.search(q, limit) if (await canon.state())["backfilling"] else []
+
+
 @router.get("/a/{key}/search")
 async def addon_search(request: Request, q: str = "", cfg: dict = Depends(addon_access)):
-    found, art = await store.search(q), await store.art_ids()
+    found = await _addon_tracks(q)
+    art = await store.art_among([t["album_id"] for t in found])
     #----- A day-rounded expiry keeps a cover's address stable, so the app can cache it
     exp = (int(time.time()) // 86400) * 86400 + ART_LIFETIME
     out = []
